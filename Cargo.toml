@@ -1,0 +1,16 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/dither-core",
+    "crates/dither-graph",
+    "crates/dither-app",
+]
+# `video_edition/` is a full standalone fork of this project that keeps
+# the experimental video feature (see `video_edition/README-VIDEO.md`);
+# it has its own workspace, so it's excluded here. `crates/dither-video`
+# was an early CLI experiment, superseded and excluded too.
+exclude = ["video_edition", "crates/dither-video"]
+
+[profile.release]
+opt-level = 3
+lto = true

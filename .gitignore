@@ -1,0 +1,12 @@
+# Rust build artifacts (stable app + the video_edition fork)
+/target
+**/target/
+
+# Scratch dirs from video frame extraction (never commit these)
+dither_video_*/
+
+.DS_Store
+*.swp
+*~
+.idea/
+.vscode/

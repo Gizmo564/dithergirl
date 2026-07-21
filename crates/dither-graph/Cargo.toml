@@ -1,0 +1,8 @@
+[package]
+name = "dither-graph"
+version = "0.1.0"
+edition = "2021"
+description = "Headless node graph engine for building dithering algorithms from primitives (Phase 2)."
+
+[dependencies]
+dither-core = { path = "../dither-core" }

@@ -1,0 +1,27 @@
+[package]
+name = "dither-video"
+version = "0.1.0"
+edition = "2021"
+
+# Isolated on purpose: this is the ONE crate that assumes an external
+# `ffmpeg`/`ffprobe` binary is installed (it shells out to them; it does
+# NOT link ffmpeg, so it adds no native build dependency). Build it only
+# when you want video processing -- `cargo build -p dither-video`. The
+# desktop app (`dither-app`) never depends on this crate, so its build is
+# completely unaffected whether or not ffmpeg is present.
+
+[[bin]]
+name = "dither-video"
+path = "src/main.rs"
+
+[dependencies]
+# Reuse the exact same graph engine, node mapping, and project format the
+# interactive editor uses -- a project you build on one frame is applied
+# unchanged to every frame. `dither-app` is a library too (see its
+# lib.rs); this depends on that library, not the binary.
+dither-app = { path = "../dither-app" }
+dither-core = { path = "../dither-core" }
+# Only for `egui::Context::default()` -- the shared render path needs a
+# context handle for texture upload, but nothing is ever drawn.
+egui = "0.34"
+image = { version = "0.25", default-features = false, features = ["png"] }

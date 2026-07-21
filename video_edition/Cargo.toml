@@ -1,0 +1,16 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/dither-core",
+    "crates/dither-graph",
+    "crates/dither-app",
+]
+# Note: `crates/dither-video` (the old standalone CLI) has been folded
+# into the desktop app -- video load/scrub/render now lives in the app's
+# UI (see `dither-app/src/video.rs` and the Video panel). The old crate
+# dir is left out of the build; it's superseded and can be deleted.
+exclude = ["crates/dither-video"]
+
+[profile.release]
+opt-level = 3
+lto = true
