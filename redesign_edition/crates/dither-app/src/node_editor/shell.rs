@@ -848,7 +848,7 @@ impl NodeEditorScreen {
         }
         let screen = ctx.content_rect();
         let width = 620.0_f32.min(screen.width() - 40.0);
-        let accent = ctx.style().visuals.selection.bg_fill;
+        let accent = ctx.global_style().visuals.selection.bg_fill;
         // Dim the window behind.
         egui::Area::new(egui::Id::new("palette_scrim"))
             .order(egui::Order::Foreground)
@@ -1531,7 +1531,7 @@ impl NodeEditorScreen {
         };
         ctx.data_mut(|d| d.remove::<WireFrame>(wid));
         let sel: std::collections::HashSet<ene::NodeId> = self.state.selected_nodes.iter().copied().collect();
-        let accent = ctx.style().visuals.selection.stroke.color;
+        let accent = ctx.global_style().visuals.selection.stroke.color;
         let time = ctx.input(|i| i.time) as f32;
         let mut animating = false;
         let mut shapes: Vec<egui::Shape> = Vec::new();

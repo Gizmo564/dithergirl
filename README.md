@@ -16,6 +16,28 @@ masks (every effect node has an *effect mask* input), and modulation (LFO, beat 
 MIDI/OSC). Works on stills, video (via ffmpeg) and a live camera, with optional GPU acceleration.
 Exports PNG/JPEG/SVG, plotter SVG, 3D LUTs, GIF, image sequences and video (MP4, ProRes with alpha).
 
+## Download
+
+Get the latest version from the [Releases page](https://github.com/gizmo564/dithergirl/releases):
+
+- **Windows**: `DitherGirl-x.y.z-windows-setup.exe` (installer) or the portable `.zip`. Windows may show
+  "Windows protected your PC" because the app isn't code-signed: click **More info > Run anyway**.
+- **macOS**: `DitherGirl-x.y.z-macOS.dmg`. Drag the app to Applications, then the first time
+  **right-click it > Open** (it isn't notarised by Apple). If macOS says it's damaged, run
+  `xattr -dr com.apple.quarantine "/Applications/Dither Girl.app"`.
+- **Linux**: `.AppImage` (any distro: `chmod +x` it and run), `.deb` for Ubuntu/Debian
+  (`sudo apt install ./dithergirl_x.y.z_amd64.deb`), or the portable `.tar.gz`.
+
+Windows, Linux and the portable builds include ffmpeg; the `.deb` installs it as a dependency.
+
+## Making a release (maintainer)
+
+1. Bump `version` in `redesign_edition/crates/dither-app/Cargo.toml`, commit.
+2. `git tag v0.2.0 && git push origin main v0.2.0` - GitHub Actions builds Windows + Linux and
+   attaches them to the release.
+3. On your Mac: `cd redesign_edition && sh scripts/release_mac.sh v0.2.0` - builds the `.dmg` and
+   uploads it to the same release (needs `brew install gh && gh auth login` once).
+
 ## Folders
 
 | Folder | What it is |

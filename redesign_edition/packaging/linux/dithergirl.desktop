@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Dither Girl
+GenericName=Dithering and glitch editor
+Comment=Node-based dithering, glitch and video looks
+Exec=dithergirl
+Icon=dithergirl
+Terminal=false
+Categories=Graphics;2DGraphics;Video;

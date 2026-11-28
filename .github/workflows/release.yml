@@ -1,0 +1,149 @@
+# Builds Windows and Linux installers and attaches them to a GitHub Release.
+# Trigger: push a tag like v0.2.0  (git tag v0.2.0 && git push origin v0.2.0)
+# The macOS .dmg is built on your own Mac with redesign_edition/scripts/release_mac.sh
+# and uploaded to the same release (Mac runners are expensive).
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and upload to (e.g. v0.2.0)"
+        required: true
+
+permissions:
+  contents: write
+
+env:
+  TAG: ${{ github.event.inputs.tag || github.ref_name }}
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # Create the release once, so the two build jobs don't race to make it.
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Create release (if needed)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$TAG" > /dev/null 2>&1 || gh release create "$TAG" --title "Dither Girl $TAG" --notes "Downloads:
+          - **Windows**: DitherGirl-*-windows-setup.exe (installer) or the portable .zip
+          - **Linux**: .AppImage (any distro), .deb (Ubuntu/Debian), or the portable .tar.gz
+          - **macOS**: DitherGirl-*-macOS.dmg (added separately)
+
+          Not affiliated with Dither Boy or Studio AAA."
+
+  windows:
+    needs: release
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: redesign_edition
+      - name: Version
+        run: echo "VERSION=${TAG#v}" >> "$GITHUB_ENV"
+      - name: Build
+        working-directory: redesign_edition
+        run: cargo build --release
+      - name: Licence file
+        run: test -f LICENSE || curl -sSL -o LICENSE https://www.gnu.org/licenses/gpl-3.0.txt
+      - name: Fetch ffmpeg (static GPL build)
+        run: |
+          curl -sSL -o ffmpeg.zip https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip
+          7z x -y ffmpeg.zip -offmpeg > /dev/null
+      - name: Stage files
+        run: |
+          S=redesign_edition/packaging/windows/stage
+          mkdir -p "$S/brand"
+          cp redesign_edition/target/release/dither-app.exe "$S/DitherGirl.exe"
+          cp redesign_edition/brand/logo.png redesign_edition/brand/icon.png redesign_edition/brand/sample.jpg "$S/brand/"
+          cp redesign_edition/brand/icon.ico "$S/icon.ico"
+          cp ffmpeg/*/bin/ffmpeg.exe ffmpeg/*/bin/ffprobe.exe "$S/"
+          cp LICENSE "$S/LICENSE.txt"
+          printf 'ffmpeg/ffprobe: GPL build from https://github.com/BtbN/FFmpeg-Builds (source: https://ffmpeg.org)\n' > "$S/THIRD-PARTY.txt"
+      - name: Installer (Inno Setup)
+        working-directory: redesign_edition/packaging/windows
+        run: |
+          choco install innosetup -y --no-progress > /dev/null
+          "/c/Program Files (x86)/Inno Setup 6/ISCC.exe" //DMyAppVersion=$VERSION dithergirl.iss
+      - name: Portable zip
+        run: |
+          cd redesign_edition/packaging/windows/stage
+          7z a -tzip "../output/DitherGirl-$VERSION-windows-portable.zip" . > /dev/null
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.TAG }}
+          files: redesign_edition/packaging/windows/output/*
+
+  linux:
+    needs: release
+    runs-on: ubuntu-22.04   # older glibc = runs on more distros
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: redesign_edition
+      - name: Version
+        run: echo "VERSION=${TAG#v}" >> "$GITHUB_ENV"
+      - name: System libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-3-dev libasound2-dev libxkbcommon-dev libwayland-dev \
+            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libgl1-mesa-dev libfuse2
+      - name: Build
+        working-directory: redesign_edition
+        run: cargo build --release
+      - name: Licence file
+        run: test -f LICENSE || curl -sSL -o LICENSE https://www.gnu.org/licenses/gpl-3.0.txt
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deb
+      - name: .deb package
+        working-directory: redesign_edition
+        run: |
+          mkdir -p out
+          cargo deb -p dither-app --no-build --output "out/dithergirl_${VERSION}_amd64.deb"
+      - name: Fetch ffmpeg (static GPL build) for the AppImage / tarball
+        run: |
+          curl -sSL -o ffmpeg.tar.xz https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz
+          mkdir ffmpeg && tar -xf ffmpeg.tar.xz -C ffmpeg --strip-components=1
+      - name: AppImage
+        working-directory: redesign_edition
+        run: |
+          A=AppDir
+          mkdir -p $A/usr/bin $A/usr/share/dithergirl/brand
+          cp target/release/dither-app $A/usr/bin/dithergirl
+          cp ../ffmpeg/bin/ffmpeg ../ffmpeg/bin/ffprobe $A/usr/bin/
+          cp brand/logo.png brand/icon.png brand/sample.jpg $A/usr/share/dithergirl/brand/
+          curl -sSL -o linuxdeploy https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage
+          chmod +x linuxdeploy
+          ./linuxdeploy --appimage-extract-and-run --appdir $A \
+            --executable $A/usr/bin/dithergirl \
+            --desktop-file packaging/linux/dithergirl.desktop \
+            --icon-file brand/icon-256.png --icon-filename dithergirl \
+            --output appimage
+          mv Dither_Girl*.AppImage "out/DitherGirl-${VERSION}-linux-x86_64.AppImage"
+      - name: Portable tarball
+        working-directory: redesign_edition
+        run: |
+          P=DitherGirl-${VERSION}-linux-x86_64
+          mkdir -p $P/brand
+          cp target/release/dither-app $P/dithergirl
+          cp ../ffmpeg/bin/ffmpeg ../ffmpeg/bin/ffprobe $P/
+          cp brand/logo.png brand/icon.png brand/sample.jpg $P/brand/
+          cp ../LICENSE $P/
+          tar -czf out/$P.tar.gz $P
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.TAG }}
+          files: redesign_edition/out/*

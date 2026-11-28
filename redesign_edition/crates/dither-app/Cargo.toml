@@ -29,3 +29,22 @@ bytemuck = { version = "1", features = ["derive"] }
 # Phase 7: animated GIF decode (multi-frame source load) and encode
 # (exporting a dithered frame sequence back out as an animated GIF).
 gif = "0.13"
+
+# Linux .deb package (built by .github/workflows/release.yml with cargo-deb).
+[package.metadata.deb]
+name = "dithergirl"
+maintainer = "gizmo564"
+copyright = "2026 gizmo564"
+license-file = ["../../../LICENSE", "0"]
+extended-description = "Node-based dithering, glitch and video-look tool. Not affiliated with Dither Boy or Studio AAA."
+depends = "$auto, ffmpeg"
+section = "graphics"
+priority = "optional"
+assets = [
+    ["target/release/dither-app", "usr/bin/dithergirl", "755"],
+    ["../../brand/logo.png", "usr/share/dithergirl/brand/logo.png", "644"],
+    ["../../brand/icon.png", "usr/share/dithergirl/brand/icon.png", "644"],
+    ["../../brand/sample.jpg", "usr/share/dithergirl/brand/sample.jpg", "644"],
+    ["../../brand/icon-256.png", "usr/share/icons/hicolor/256x256/apps/dithergirl.png", "644"],
+    ["../../packaging/linux/dithergirl.desktop", "usr/share/applications/dithergirl.desktop", "644"],
+]

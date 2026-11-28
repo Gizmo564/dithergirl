@@ -44,26 +44,29 @@ pub fn tool_path(tool: &str) -> PathBuf {
         return p;
     }
     let mut candidates: Vec<PathBuf> = Vec::new();
+    let file = if cfg!(windows) { format!("{tool}.exe") } else { tool.to_owned() };
     if let Some(dir) = std::env::var_os("DITHER_FFMPEG_DIR") {
-        candidates.push(PathBuf::from(dir).join(tool));
+        candidates.push(PathBuf::from(dir).join(&file));
     }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            candidates.push(dir.join(tool));
-            candidates.push(dir.join("../Resources").join(tool));
+            candidates.push(dir.join(&file));
+            candidates.push(dir.join("../Resources").join(&file));
             // `cargo run` / target/release: a `vendor/` folder in the project.
-            candidates.push(dir.join("../../vendor").join(tool));
+            candidates.push(dir.join("../../vendor").join(&file));
         }
     }
-    candidates.push(PathBuf::from("/opt/homebrew/bin").join(tool));
-    candidates.push(PathBuf::from("/usr/local/bin").join(tool));
-    let found = candidates.into_iter().find(|p| p.is_file()).unwrap_or_else(|| PathBuf::from(tool));
+    if cfg!(target_os = "macos") {
+        candidates.push(PathBuf::from("/opt/homebrew/bin").join(&file));
+        candidates.push(PathBuf::from("/usr/local/bin").join(&file));
+    }
+    let found = candidates.into_iter().find(|p| p.is_file()).unwrap_or_else(|| PathBuf::from(&file));
     // A downloaded ffmpeg carries macOS's "quarantine" flag (and often no
     // signature), so Gatekeeper asks for permission every time it runs.
     // Clear the flag and ad-hoc sign our bundled/vendor copy once.
     // Homebrew's copies are left alone.
     let s = found.to_string_lossy();
-    if found.is_file() && !s.starts_with("/opt/homebrew") && !s.starts_with("/usr/local") {
+    if cfg!(target_os = "macos") && found.is_file() && !s.starts_with("/opt/homebrew") && !s.starts_with("/usr/local") {
         let _ = Command::new("/usr/bin/xattr").args(["-d", "com.apple.quarantine"]).arg(&found).output();
         let signed = Command::new("/usr/bin/codesign")
             .args(["-v"])
@@ -81,13 +84,50 @@ pub fn tool_path(tool: &str) -> PathBuf {
     found
 }
 
+/// A `Command` for ffmpeg / ffprobe. On Windows it's started without a
+/// console window (otherwise one flashes up for every call).
+pub fn tool_cmd(tool: &str) -> Command {
+    #[allow(unused_mut)]
+    let mut c = Command::new(tool_path(tool));
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        c.creation_flags(CREATE_NO_WINDOW);
+    }
+    c
+}
+
+/// ffmpeg input arguments for a live camera on this OS. `device` is what
+/// the device list returned (an AVFoundation index on macOS, a DirectShow
+/// name on Windows, a /dev/video path on Linux); a bare number picks the
+/// N-th camera everywhere.
+fn capture_input_args(device: &str, rate: &str) -> Vec<String> {
+    let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<String>>();
+    if cfg!(target_os = "macos") {
+        v(&["-f", "avfoundation", "-framerate", rate, "-i", &format!("{device}:none")])
+    } else if cfg!(windows) {
+        let name = match device.parse::<usize>() {
+            Ok(i) => list_capture_devices().get(i).map(|d| d.0.clone()).unwrap_or_else(|| device.to_owned()),
+            Err(_) => device.to_owned(),
+        };
+        v(&["-f", "dshow", "-framerate", rate, "-i", &format!("video={name}")])
+    } else {
+        let path = match device.parse::<usize>() {
+            Ok(i) => format!("/dev/video{i}"),
+            Err(_) => device.to_owned(),
+        };
+        v(&["-f", "v4l2", "-framerate", rate, "-i", &path])
+    }
+}
+
 /// The "one output frame per input frame" option: `-fps_mode` (ffmpeg 5.1+;
 /// the old `-vsync` was removed in recent builds). Very old ffmpegs only
 /// know `-vsync`, which also accepts the value "passthrough".
 pub fn passthrough_flag() -> &'static str {
     static FLAG: OnceLock<&'static str> = OnceLock::new();
     FLAG.get_or_init(|| {
-        let help = Command::new(tool_path("ffmpeg"))
+        let help = tool_cmd("ffmpeg")
             .args(["-hide_banner", "-h", "long"])
             .output()
             .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
@@ -109,7 +149,7 @@ pub fn ensure_tools() -> Result<(), String> {
         return Ok(());
     }
     for tool in ["ffmpeg", "ffprobe"] {
-        Command::new(tool_path(tool))
+        tool_cmd(tool)
             .arg("-version")
             .output()
             .map_err(|_| {
@@ -237,7 +277,7 @@ pub fn start_load(input: &Path) -> Result<VideoLoad, String> {
     let (p2, c2, w2, input2) = (progress.clone(), cancel.clone(), work.clone(), input.to_path_buf());
     let handle = std::thread::spawn(move || -> Result<VideoSession, String> {
         let in_dir = w2.join("in");
-        let mut child = Command::new(tool_path("ffmpeg"))
+        let mut child = tool_cmd("ffmpeg")
             .args(["-nostats", "-v", "error", "-y", "-i"])
             .arg(&input2)
             .args([passthrough_flag(), "passthrough", "-compression_level", "1", "-progress", "pipe:1"])
@@ -319,7 +359,7 @@ pub fn probe_frame_rate(input: &Path) -> Option<String> {
 }
 
 fn probe_entry(input: &Path, entry: &str) -> Option<String> {
-    let output = Command::new(tool_path("ffprobe"))
+    let output = tool_cmd("ffprobe")
         .args(["-v", "0", "-of", "csv=p=0", "-select_streams", "v:0", "-show_entries", entry])
         .arg(input)
         .output()
@@ -351,7 +391,7 @@ pub fn cleanup(work: &Path) {
 }
 
 fn run_ffmpeg(args: &[&str]) -> Result<(), String> {
-    let status = Command::new(tool_path("ffmpeg"))
+    let status = tool_cmd("ffmpeg")
         .args(args)
         .status()
         .map_err(|e| format!("running ffmpeg: {e}"))?;
@@ -366,7 +406,7 @@ fn run_ffmpeg(args: &[&str]) -> Result<(), String> {
 /// samples at `sample_rate` Hz (ffmpeg does the decoding/resampling).
 pub fn decode_audio_mono(input: &Path, sample_rate: u32) -> Result<Vec<f32>, String> {
     ensure_tools()?;
-    let out = Command::new(tool_path("ffmpeg"))
+    let out = tool_cmd("ffmpeg")
         .args(["-v", "error", "-i"])
         .arg(input)
         .args(["-vn", "-ac", "1", "-ar", &sample_rate.to_string(), "-f", "f32le", "-"])
@@ -408,7 +448,7 @@ pub fn session_duration_secs(session: &VideoSession) -> f32 {
 pub fn hardware_encoder_available() -> bool {
     static OK: OnceLock<bool> = OnceLock::new();
     *OK.get_or_init(|| {
-        Command::new(tool_path("ffmpeg"))
+        tool_cmd("ffmpeg")
             .args([
                 "-v", "error", "-f", "lavfi", "-i", "color=c=black:s=64x64:d=0.1", "-c:v", "h264_videotoolbox",
                 "-b:v", "1M", "-f", "null", "-",
@@ -453,7 +493,7 @@ impl FrameDecoder {
     /// extraction, so frame N here is frame N of the scrub timeline.
     pub fn start(input: &Path, width: u32, height: u32) -> Result<Self, String> {
         ensure_tools()?;
-        let mut child = Command::new(tool_path("ffmpeg"))
+        let mut child = tool_cmd("ffmpeg")
             .args(["-nostats", "-v", "error", "-i"])
             .arg(input)
             .args([passthrough_flag(), "passthrough", "-f", "rawvideo", "-pix_fmt", "rgba", "-"])
@@ -622,7 +662,7 @@ impl FrameEncoder {
         ]);
         }
 
-        let mut child = Command::new(tool_path("ffmpeg"))
+        let mut child = tool_cmd("ffmpeg")
             .args(&args)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -713,9 +753,9 @@ impl LiveCapture {
                 if s2.load(Ordering::Relaxed) {
                     return;
                 }
-                let spawned = Command::new(tool_path("ffmpeg"))
-                    .args(["-nostats", "-hide_banner", "-v", "error", "-f", "avfoundation", "-framerate", &rate])
-                    .args(["-i", &format!("{device}:none")])
+                let spawned = tool_cmd("ffmpeg")
+                    .args(["-nostats", "-hide_banner", "-v", "error"])
+                    .args(capture_input_args(&device, &rate))
                     .args(["-vf", &format!("scale={w}:{h}"), "-f", "rawvideo", "-pix_fmt", "rgba", "-"])
                     .stdin(Stdio::null())
                     .stdout(Stdio::piped())
@@ -813,17 +853,47 @@ impl Drop for LiveCapture {
     }
 }
 
-/// AVFoundation video devices as (index, name), e.g. ("0", "FaceTime HD
-/// Camera"), ("1", "Capture screen 0").
+/// Camera devices as (id, display name): AVFoundation ("0", "FaceTime HD
+/// Camera") on macOS, DirectShow names on Windows, /dev/video* on Linux.
 pub fn list_capture_devices() -> Vec<(String, String)> {
-    let Ok(out) = Command::new(tool_path("ffmpeg"))
-        .args(["-hide_banner", "-f", "avfoundation", "-list_devices", "true", "-i", ""])
-        .output()
-    else {
+    if cfg!(target_os = "linux") {
+        let mut v: Vec<(String, String)> = std::fs::read_dir("/dev")
+            .map(|rd| {
+                rd.filter_map(|e| e.ok())
+                    .map(|e| e.path())
+                    .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("video")))
+                    .map(|p| (p.display().to_string(), p.display().to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        v.sort();
+        return v;
+    }
+    let args: &[&str] = if cfg!(windows) {
+        &["-hide_banner", "-list_devices", "true", "-f", "dshow", "-i", "dummy"]
+    } else {
+        &["-hide_banner", "-f", "avfoundation", "-list_devices", "true", "-i", ""]
+    };
+    let Ok(out) = tool_cmd("ffmpeg").args(args).output() else {
         return Vec::new();
     };
     let text = String::from_utf8_lossy(&out.stderr);
     let mut devices = Vec::new();
+    if cfg!(windows) {
+        // [dshow @ ...] "Integrated Camera" (video)
+        for line in text.lines() {
+            if !line.contains("(video)") {
+                continue;
+            }
+            if let (Some(a), Some(b)) = (line.find('"'), line.rfind('"')) {
+                if b > a {
+                    let name = line[a + 1..b].to_owned();
+                    devices.push((name.clone(), name));
+                }
+            }
+        }
+        return devices;
+    }
     let mut in_video = false;
     for line in text.lines() {
         if line.contains("video devices") {

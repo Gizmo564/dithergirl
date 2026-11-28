@@ -7489,7 +7489,7 @@ fn apply_theme_accent(ctx: &egui::Context, t: u8, accent_idx: Option<usize>) {
     v.window_corner_radius = egui::CornerRadius::same(10);
     ctx.set_visuals(v);
     // G1 spacing + G3 monospace numbers.
-    ctx.style_mut(|s| {
+    ctx.global_style_mut(|s| {
         s.spacing.item_spacing = egui::vec2(8.0, 6.0);
         s.spacing.button_padding = egui::vec2(8.0, 3.0);
         s.spacing.interact_size.y = 22.0;
@@ -7529,7 +7529,11 @@ fn category_color(c: NodeCategory, theme: u8) -> egui::Color32 {
 
 /// Where "Save as template" writes and where your templates are read from.
 fn user_templates_dir() -> PathBuf {
-    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join(crate::brand::DATA_DIR_NAME)
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join(crate::brand::DATA_DIR_NAME)
 }
 
 /// Width (at 100% zoom) of a node's settings area.
@@ -14595,6 +14599,7 @@ impl NodeEditorScreen {
             | EditorNodeTemplate::ParticleFlow
             | EditorNodeTemplate::CoherentDiffusion
             | EditorNodeTemplate::KeyMask
+            | EditorNodeTemplate::LumaMask
             | EditorNodeTemplate::ScopeLines => dgraph::NodeKind::Fx {
                     input: resolve_input(graph, node, "image", id_map),
                     guide: resolve_input(graph, node, "guide", id_map),

@@ -13,7 +13,7 @@ BUNDLE_ID=$(sed -n 's/^pub const BUNDLE_ID: &str = "\(.*\)";/\1/p' "$BRAND")
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/dither-app/Cargo.toml | head -n 1)
 [ -n "$NAME" ] || NAME=Dither
 [ -n "$BUNDLE_ID" ] || BUNDLE_ID=app.dither.desktop
-cargo build --release
+[ -n "$SKIP_BUILD" ] || cargo build --release
 BIN=$(find target/release -maxdepth 1 -type f -perm -111 -name 'dither*' ! -name '*.d' | head -n 1)
 [ -n "$BIN" ] || { echo "release binary not found in target/release"; exit 1; }
 APP="dist/$NAME.app"

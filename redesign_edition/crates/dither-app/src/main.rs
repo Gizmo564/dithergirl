@@ -1,3 +1,6 @@
+// Release builds on Windows run without a console window behind the app.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 //! Thin binary shell: all substance lives in the `dither_app` library
 //! (see `lib.rs`); this just opens the desktop window.
 

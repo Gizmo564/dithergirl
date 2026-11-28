@@ -228,7 +228,7 @@ impl NodeEditorScreen {
         let mut out = String::new();
         for tool in ["ffmpeg", "ffprobe"] {
             let path = crate::video::tool_path(tool);
-            let ok = std::process::Command::new(&path)
+            let ok = crate::video::tool_cmd(tool)
                 .arg("-version")
                 .output()
                 .ok()

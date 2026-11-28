@@ -34,6 +34,8 @@ fn asset_dirs() -> Vec<PathBuf> {
             dirs.push(d.join("brand"));
             dirs.push(d.join("../Resources/brand"));
             dirs.push(d.join("../Resources"));
+            // Linux packages install data under /usr/share/dithergirl.
+            dirs.push(d.join("../share/dithergirl/brand"));
         }
     }
     dirs.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../brand"));
