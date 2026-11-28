@@ -30,12 +30,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release view "$TAG" > /dev/null 2>&1 || gh release create "$TAG" --title "Dither Girl $TAG" --notes "Downloads:
-          - **Windows**: DitherGirl-*-windows-setup.exe (installer) or the portable .zip
-          - **Linux**: .AppImage (any distro), .deb (Ubuntu/Debian), or the portable .tar.gz
-          - **macOS**: DitherGirl-*-macOS.dmg (added separately)
-
-          Not affiliated with Dither Boy or Studio AAA."
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release edit "$TAG" --title "dithergirl $TAG" --notes-file .github/release-notes.md
+          else
+            gh release create "$TAG" --title "dithergirl $TAG" --notes-file .github/release-notes.md
+          fi
 
   windows:
     needs: release

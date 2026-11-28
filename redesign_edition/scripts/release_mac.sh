@@ -37,6 +37,6 @@ hdiutil create -volname "$NAME" -srcfolder "$STAGE" -ov -format UDZO "$DMG" > /d
 rm -rf "$STAGE"
 echo "Built $DMG"
 
-gh release view "$TAG" > /dev/null 2>&1 || gh release create "$TAG" --title "Dither Girl $TAG" --notes "Not affiliated with Dither Boy or Studio AAA."
+gh release view "$TAG" > /dev/null 2>&1 || gh release create "$TAG" --title "dithergirl $TAG" --notes-file ../.github/release-notes.md
 gh release upload "$TAG" "$DMG" --clobber
 echo "Uploaded $DMG to release $TAG"
