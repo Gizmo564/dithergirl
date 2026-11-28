@@ -7,6 +7,7 @@ pub mod error_diffusion;
 pub mod expr;
 pub mod filters;
 pub mod fx;
+pub mod fx_extra;
 pub mod generators;
 pub mod glitch;
 pub mod halftone;

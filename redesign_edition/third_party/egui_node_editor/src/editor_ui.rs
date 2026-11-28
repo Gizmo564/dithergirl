@@ -376,6 +376,9 @@ where
         {
             let frame = (ui.layer_id(), wire_slot, ui.clip_rect(), self.pan_zoom.zoom, std::sync::Arc::new(wires));
             ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("ene_wire_frame"), frame));
+            // Where each node is on screen (for the app's right-click menu).
+            let rects = std::sync::Arc::new(node_rects.clone());
+            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("ene_node_rects"), rects));
         }
 
         /* Handle responses from drawing nodes */

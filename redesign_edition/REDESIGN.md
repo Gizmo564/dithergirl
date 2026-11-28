@@ -38,6 +38,13 @@ still works with plain wires.
   turns the motion off).
 - **Look**: Graphite theme by default, roomier spacing, monospace numbers on sliders and values.
 - **Presets screen** is still there: View > Classic Presets Screen (and "Back to the editor").
+- **Right-click a node** for its menu: save / load preset, reset, add or remove the effect mask,
+  Apply to (one part of the colour), bypass, collapse, preview, compare, animate & randomise, lock
+  seed, put in a frame, duplicate, delete, explain. Right-click empty canvas still adds a node.
+- **Custom** section at the top of the library: your saved presets and groups (import / export as
+  files). **Reroute** dots and **frames** (labelled boxes behind nodes) for tidying.
+- **A/B snapshots** (Graph > Store as A / B, then `\` to flip), a **render queue** (Render > Render
+  Queue), **proxy video** (File > Load Video as Proxy) and autosave that also keeps loaded pictures.
 
 ## Sample photo for thumbnails
 

@@ -44,6 +44,18 @@ pub struct ProjectFile {
     /// Global soundtrack (Video panel).
     #[serde(default)]
     pub soundtrack_path: Option<PathBuf>,
+    /// Labelled boxes drawn behind groups of nodes.
+    #[serde(default)]
+    pub frames: Vec<FrameBox>,
+}
+
+/// A frame/comment box around some nodes (by node uid). It follows its
+/// nodes, so it never needs moving by itself.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct FrameBox {
+    pub title: String,
+    pub color: [u8; 3],
+    pub members: Vec<u64>,
 }
 
 impl ProjectFile {
@@ -269,6 +281,18 @@ pub struct ProjectNode {
     pub line_noise_seed: u32,
     #[serde(default)]
     pub bypassed: bool,
+    /// Extra settings on existing nodes (see `ext_params`); 0 = original behaviour.
+    #[serde(default)]
+    pub xp: [f32; 8],
+    /// ASCII Dither: your own characters.
+    #[serde(default)]
+    pub ascii_chars: String,
+    /// "Apply to" (right-click menu): 0 everything, else one colour component.
+    #[serde(default)]
+    pub apply_to: u8,
+    /// The effect-mask input has been added (right-click > Add effect mask).
+    #[serde(default)]
+    pub effect_mask_on: bool,
     /// Effect mask settings (see `EditorNodeData::effect_mask_*`).
     #[serde(default)]
     pub effect_mask_invert: bool,
@@ -602,6 +626,15 @@ pub struct ParamDriver {
     /// 3 ease in-out, 4 hold (step).
     #[serde(default)]
     pub ease: u8,
+    /// A formula instead of a source node, e.g. `sin(t*6.28)*0.5+0.5`
+    /// (t = 0..1 through the timeline, x = seconds, y = frame). Its 0..1
+    /// result is mapped from `min` to `max` like a source.
+    #[serde(default)]
+    pub expr: String,
+    /// Response curve applied to the 0..1 source value (1 = straight;
+    /// above 1 eases in, below 1 eases out).
+    #[serde(default = "d_one_f")]
+    pub curve: f32,
 }
 
 fn d_mask_shape() -> dither_core::dither::crossmod::MaskShape {

@@ -386,6 +386,12 @@ pub fn combine_channels(a: &Buffer, b: &Buffer, c: &Buffer, mode: JoinMode) -> B
 /// subtractively -- the rosette print look. `cell` is the screen
 /// spacing.
 pub fn cmyk_halftone(buf: &Buffer, cell: u32) -> Buffer {
+    cmyk_halftone_ex(buf, cell, 0.0, 0.0, 0)
+}
+
+/// `cmyk_halftone` with print misregistration: each plate is shifted by up
+/// to `offset` px and its screen angle is off by up to `angle_err` degrees.
+pub fn cmyk_halftone_ex(buf: &Buffer, cell: u32, offset: f32, angle_err: f32, seed: u32) -> Buffer {
     let (w, h) = (buf.width, buf.height);
     if w == 0 || h == 0 {
         return buf.clone();
@@ -411,12 +417,16 @@ pub fn cmyk_halftone(buf: &Buffer, cell: u32) -> Buffer {
     let max_r = cell * 0.5 * std::f32::consts::SQRT_2;
     // Screen angles C 15°, M 75°, Y 0°, K 45° -- sin/cos hoisted out of
     // the per-pixel loop.
-    let screens: [(f32, f32); 4] = [15.0f32, 75.0, 0.0, 45.0].map(|d: f32| {
-        let a = d.to_radians();
-        (a.cos(), a.sin())
-    });
+    let rnd = |k: i64| crate::dither::signals::hash01(k, seed) * 2.0 - 1.0;
+    let mut screens: [(f32, f32); 4] = [(0.0, 0.0); 4];
+    let mut shifts: [(f32, f32); 4] = [(0.0, 0.0); 4];
+    for (i, d) in [15.0f32, 75.0, 0.0, 45.0].into_iter().enumerate() {
+        let a = (d + rnd(i as i64 * 3) * angle_err).to_radians();
+        screens[i] = (a.cos(), a.sin());
+        shifts[i] = (rnd(i as i64 * 3 + 1) * offset, rnd(i as i64 * 3 + 2) * offset);
+    }
     let ink = |plane: usize, (ca, sa): (f32, f32), x: u32, y: u32| -> bool {
-        let (fx, fy) = (x as f32, y as f32);
+        let (fx, fy) = (x as f32 - shifts[plane].0, y as f32 - shifts[plane].1);
         let rx = fx * ca - fy * sa;
         let ry = fx * sa + fy * ca;
         let cxs = (rx / cell).floor() * cell + cell * 0.5;

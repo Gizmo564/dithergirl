@@ -81,6 +81,8 @@ pub struct GpuContext {
     bind_group_layout: wgpu::BindGroupLayout,
     /// Compiled image kernels (line contour, blur, ...), built on first use.
     kernels: std::sync::Mutex<std::collections::HashMap<&'static str, std::sync::Arc<Kernel>>>,
+    /// Shader-node programs by code hash (compile errors cached too).
+    custom: std::sync::Mutex<std::collections::HashMap<u64, Result<std::sync::Arc<Kernel>, String>>>,
     /// Human-readable adapter name, e.g. "Apple M2".
     pub adapter_name: String,
 }
@@ -178,6 +180,7 @@ impl GpuContext {
             pipeline,
             bind_group_layout,
             kernels: std::sync::Mutex::new(std::collections::HashMap::new()),
+            custom: std::sync::Mutex::new(std::collections::HashMap::new()),
             adapter_name,
         })
     }
@@ -280,6 +283,35 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 "#;
 
+/// Helpers available to Shader-node code.
+const SHADER_PRELUDE: &str = r#"
+@group(0) @binding(1) var<storage, read> src: array<u32>;
+@group(0) @binding(2) var<storage, read_write> dst: array<u32>;
+fn W() -> i32 { return i32(p(1u)); }
+fn H() -> i32 { return i32(p(2u)); }
+fn T() -> f32 { return pf(3u); }
+fn P(i: u32) -> f32 { return pf(4u + min(i, 7u)); }
+fn pixel(x: i32, y: i32) -> vec4<f32> {
+    let cx = clamp(x, 0, W() - 1);
+    let cy = clamp(y, 0, H() - 1);
+    return vec4<f32>(unpack(src[u32(cy) * u32(W()) + u32(cx)])) / 255.0;
+}
+"#;
+
+const SHADER_MAIN: &str = r#"
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x + gid.y * p(0u);
+    let w = u32(W());
+    let h = u32(H());
+    if (idx >= w * h) { return; }
+    let x = i32(idx % w);
+    let y = i32(idx / w);
+    let o = clamp(effect(pixel(x, y), x, y), vec4<f32>(0.0), vec4<f32>(1.0));
+    dst[idx] = pack(vec4<u32>(round(o * 255.0)));
+}
+"#;
+
 const BOX_BLUR_WGSL: &str = r#"
 @group(0) @binding(1) var<storage, read> src: array<u32>;
 @group(0) @binding(2) var<storage, read_write> dst: array<u32>;
@@ -367,7 +399,12 @@ impl GpuContext {
         if let Some(k) = cache.get(name) {
             return k.clone();
         }
-        let src = format!("{COMMON_WGSL}\n{body}");
+        let k = std::sync::Arc::new(self.build_kernel(name, format!("{COMMON_WGSL}\n{body}"), inputs));
+        cache.insert(name, k.clone());
+        k
+    }
+
+    fn build_kernel(&self, name: &str, src: String, inputs: u32) -> Kernel {
         let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some(name),
             source: wgpu::ShaderSource::Wgsl(src.into()),
@@ -408,20 +445,50 @@ impl GpuContext {
             compilation_options: wgpu::PipelineCompilationOptions::default(),
             cache: None,
         });
-        let k = std::sync::Arc::new(Kernel { pipeline, layout });
-        cache.insert(name, k.clone());
-        k
+        Kernel { pipeline, layout }
+    }
+
+    /// Compile (once per distinct code) the Shader node's program.
+    fn custom_kernel(&self, code: &str) -> Result<std::sync::Arc<Kernel>, String> {
+        use std::hash::{Hash, Hasher};
+        let mut hs = std::collections::hash_map::DefaultHasher::new();
+        code.hash(&mut hs);
+        let key = hs.finish();
+        if let Some(r) = self.custom.lock().ok().and_then(|c| c.get(&key).cloned()) {
+            return r;
+        }
+        let src = format!("{COMMON_WGSL}\n{SHADER_PRELUDE}\n{code}\n{SHADER_MAIN}");
+        self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let k = self.build_kernel("custom_shader", src, 1);
+        let r = match pollster::block_on(self.device.pop_error_scope()) {
+            Some(e) => Err(e.to_string()),
+            None => Ok(std::sync::Arc::new(k)),
+        };
+        if let Ok(mut c) = self.custom.lock() {
+            if c.len() > 32 {
+                c.clear();
+            }
+            c.insert(key, r.clone());
+        }
+        r
     }
 
     /// Run kernel `name` over `threads` invocations. `words` is the uniform
     /// (word 0 is overwritten with the dispatch stride); `inputs` are the
     /// read-only buffers; returns the `out_bytes`-sized output. `None` on
     /// any GPU error (the caller falls back to the CPU).
-    fn run(&self, name: &'static str, body: &str, mut words: Vec<u32>, inputs: &[&[u8]], out_bytes: u64, threads: u32) -> Option<Vec<u8>> {
+    fn run(&self, name: &'static str, body: &str, words: Vec<u32>, inputs: &[&[u8]], out_bytes: u64, threads: u32) -> Option<Vec<u8>> {
         if threads == 0 || out_bytes == 0 {
             return None;
         }
         let k = self.kernel(name, body, inputs.len() as u32);
+        self.run_kernel(&k, name, words, inputs, out_bytes, threads)
+    }
+
+    fn run_kernel(&self, k: &Kernel, name: &str, mut words: Vec<u32>, inputs: &[&[u8]], out_bytes: u64, threads: u32) -> Option<Vec<u8>> {
+        if threads == 0 || out_bytes == 0 {
+            return None;
+        }
         let groups = (threads + 63) / 64;
         let gx = groups.min(65_535);
         let gy = (groups + gx - 1) / gx;
@@ -566,6 +633,18 @@ impl GpuAccelerator for GpuContext {
         )?;
         let f: Vec<f32> = out.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
         Some(f.chunks_exact(2).map(|c| [c[0], c[1]]).collect())
+    }
+
+    fn custom_shader(&self, buf: &dither_core::Buffer, code: &str, params: &[f32; 8], time: f32) -> Option<Result<dither_core::Buffer, String>> {
+        let (w, h) = (buf.width, buf.height);
+        let k = match self.custom_kernel(code) {
+            Ok(k) => k,
+            Err(e) => return Some(Err(e)),
+        };
+        let mut words = vec![0, w, h, time.to_bits()];
+        words.extend(params.iter().map(|v| v.to_bits()));
+        let out = self.run_kernel(&k, "custom_shader", words, &[&buf.pixels], (w as u64) * (h as u64) * 4, w * h)?;
+        Some(Ok(dither_core::Buffer { width: w, height: h, pixels: out }))
     }
 
     fn box_blur(&self, buf: &dither_core::Buffer, radius: u32) -> Option<dither_core::Buffer> {

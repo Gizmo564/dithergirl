@@ -39,6 +39,7 @@ const AUTOSAVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30
 
 impl DitherApp {
     pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
+        dither_graph::set_codec_hook(crate::video::codec_roundtrip);
         let status = match write_builtin_presets() {
             Ok(dir) => format!("Ready. Built-in presets available in {}", dir.display()),
             Err(e) => format!("Ready. (Could not write presets/ folder: {e})"),
@@ -64,6 +65,11 @@ impl DitherApp {
         std::env::temp_dir().join("dither_autosave.dithergraph")
     }
 
+    /// Pictures loaded into nodes, saved beside the autosave as <uid>.png.
+    fn autosave_images_dir() -> PathBuf {
+        std::env::temp_dir().join("dither_autosave_images")
+    }
+
     /// Periodically write the working graph to a recovery file so an
     /// unexpected exit (or a crash in an experimental feature) doesn't
     /// lose the session. Cheap: just the node graph, no image pixels, and
@@ -75,6 +81,7 @@ impl DitherApp {
         }
         self.last_autosave = std::time::Instant::now();
         let _ = self.node_editor.save_project(&Self::autosave_path(), self.source_path.clone());
+        self.node_editor.save_autosave_images(&Self::autosave_images_dir());
     }
 
     fn load_image(&mut self, ctx: &egui::Context, path: PathBuf) {
@@ -553,6 +560,7 @@ impl DitherApp {
         let path = Self::autosave_path();
         match self.node_editor.load_project(ctx, &path) {
             Ok(source_image_path) => {
+                self.node_editor.restore_autosave_images(ctx, &Self::autosave_images_dir());
                 self.mode = AppMode::NodeEditor;
                 self.selected_preset = None;
                 self.source_path = source_image_path;

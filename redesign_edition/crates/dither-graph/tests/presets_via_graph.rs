@@ -46,6 +46,7 @@ fn floyd_steinberg_via_graph_matches_hardcoded_preset() {
         input: Some(InputRef::new(input)),
         kernel: error_diffusion::FLOYD_STEINBERG,
         serpentine: false,
+        space: 0,
     });
     let output = graph.add_node(NodeKind::ImageOutput {
         input: Some(InputRef::new(diffuse)),
@@ -140,6 +141,7 @@ fn changing_an_upstream_node_invalidates_the_downstream_cache() {
         input: Some(InputRef::new(input)),
         kernel: error_diffusion::FLOYD_STEINBERG,
         serpentine: false,
+        space: 0,
     });
     let output = graph.add_node(NodeKind::ImageOutput {
         input: Some(InputRef::new(diffuse)),
@@ -162,6 +164,7 @@ fn changing_an_upstream_node_invalidates_the_downstream_cache() {
             input: Some(InputRef::new(input)),
             kernel: error_diffusion::ATKINSON,
             serpentine: false,
+        space: 0,
         },
     );
 

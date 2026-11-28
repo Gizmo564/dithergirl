@@ -12,8 +12,11 @@ An open alternative to Dither Boy, written in Rust.</p>
 Build looks by wiring nodes together and see the result live: 150+ nodes covering dithering (error
 diffusion, ordered, 30-pattern Dither Lab, halftones, palettes), colour, stylize, distortion, glitch
 (datamosh, pixel sort, VHS, slit-scan), patterns (noise, reaction-diffusion, cellular automata),
-masks (every effect node has an *effect mask* input), and modulation (LFO, beat detection, audio,
-MIDI/OSC). Works on stills, video (via ffmpeg) and a live camera, with optional GPU acceleration.
+masks (any effect node can take an *effect mask*), compression artifacts (DCT, wavelet, chroma
+subsampling, bit rot, stream damage, interlace, a real ffmpeg codec round-trip), an Advanced section
+(custom kernels, threshold maps, WGSL shaders, formula drivers), and modulation (LFO, beat detection,
+audio, MIDI/OSC). Works on stills, video (via ffmpeg, with proxy editing and a render queue) and a
+live camera, with optional GPU acceleration. Right-click a node for presets, masks, framing and more.
 Exports PNG/JPEG/SVG, plotter SVG, 3D LUTs, GIF, image sequences and video (MP4, ProRes with alpha).
 
 ## Download

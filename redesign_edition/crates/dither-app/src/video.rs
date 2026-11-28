@@ -254,7 +254,16 @@ impl VideoLoad {
 
 /// Start splitting `input` into PNG frames in the background (see
 /// `VideoLoad`). Same result as `load`, without freezing the app.
-pub fn start_load(input: &Path) -> Result<VideoLoad, String> {
+/// Width and height of the first video stream.
+pub fn probe_size(input: &Path) -> Option<(u32, u32)> {
+    let w = probe_entry(input, "stream=width")?.parse().ok()?;
+    let h = probe_entry(input, "stream=height")?.parse().ok()?;
+    Some((w, h))
+}
+
+/// Extract a video's frames in the background. `proxy` > 1 extracts them at
+/// 1/proxy size for faster editing (the final render decodes the original).
+pub fn start_load(input: &Path, proxy: u32) -> Result<VideoLoad, String> {
     ensure_tools()?;
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -280,6 +289,7 @@ pub fn start_load(input: &Path) -> Result<VideoLoad, String> {
         let mut child = tool_cmd("ffmpeg")
             .args(["-nostats", "-v", "error", "-y", "-i"])
             .arg(&input2)
+            .args(if proxy > 1 { vec!["-vf".to_owned(), format!("scale=iw/{proxy}:-2")] } else { Vec::new() })
             .args([passthrough_flag(), "passthrough", "-compression_level", "1", "-progress", "pipe:1"])
             .arg(in_dir.join("frame_%06d.png"))
             .stdin(Stdio::null())
@@ -918,4 +928,71 @@ pub fn list_capture_devices() -> Vec<(String, String)> {
         }
     }
     devices
+}
+
+/// Codec Round-trip node: encode one frame with a real codec at low quality
+/// and decode it again (registered with `dither_graph::set_codec_hook`).
+/// p: codec (0 H.264, 1 HEVC, 2 MPEG-2, 3 MPEG-4 Part 2, 4 MJPEG, 5 VP8),
+/// damage (0..1), downscale (1..4), 4:2:0 colour (0/1).
+pub fn codec_roundtrip(buf: &Buffer, p: &[f32; 8]) -> Result<Buffer, String> {
+    static N: AtomicU64 = AtomicU64::new(0);
+    ensure_tools()?;
+    let (w, h) = (buf.width, buf.height);
+    let down = p[2].round().clamp(1.0, 4.0) as u32;
+    // Even sizes: 4:2:0 needs them.
+    let ew = ((w / down).max(16) + 1) & !1;
+    let eh = ((h / down).max(16) + 1) & !1;
+    let loss = p[1].clamp(0.0, 1.0);
+    let lerp = |a: f32, b: f32| (a + (b - a) * loss).round() as i32;
+    let sub = p[3] > 0.5;
+    let codec = p[0].round() as i32;
+    let (enc, mut args, pix): (&str, Vec<String>, &str) = match codec {
+        1 => ("libx265", vec!["-crf".into(), lerp(22.0, 51.0).to_string(), "-x265-params".into(), "log-level=error".into()], if sub { "yuv420p" } else { "yuv444p" }),
+        2 => ("mpeg2video", vec!["-q:v".into(), lerp(2.0, 31.0).to_string()], if sub { "yuv420p" } else { "yuv422p" }),
+        3 => ("mpeg4", vec!["-q:v".into(), lerp(2.0, 31.0).to_string()], "yuv420p"),
+        4 => ("mjpeg", vec!["-q:v".into(), lerp(2.0, 31.0).to_string()], if sub { "yuvj420p" } else { "yuvj444p" }),
+        5 => {
+            let kbps = ((ew * eh) as f32 / 1000.0 * (1.0 - loss * 0.97)).max(8.0) as i32;
+            ("libvpx", vec!["-b:v".into(), format!("{kbps}k"), "-deadline".into(), "realtime".into()], "yuv420p")
+        }
+        _ => ("libx264", vec!["-crf".into(), lerp(18.0, 51.0).to_string(), "-preset".into(), "veryfast".into()], if sub { "yuv420p" } else { "yuv444p" }),
+    };
+    let file = std::env::temp_dir().join(format!("dither_codec_{}_{}.mkv", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+    let mut cmd = tool_cmd("ffmpeg");
+    cmd.args(["-y", "-hide_banner", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", &format!("{w}x{h}"), "-i", "-"])
+        .args(["-frames:v", "1", "-vf", &format!("scale={ew}:{eh}:flags=area"), "-c:v", enc])
+        .args(args.drain(..))
+        .args(["-pix_fmt", pix])
+        .arg(&file)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| format!("starting ffmpeg: {e}"))?;
+    if let Some(mut si) = child.stdin.take() {
+        si.write_all(&buf.pixels).map_err(|e| format!("sending the frame to ffmpeg: {e}"))?;
+    }
+    let enc_out = child.wait_with_output().map_err(|e| e.to_string())?;
+    if !enc_out.status.success() {
+        let _ = std::fs::remove_file(&file);
+        let msg = String::from_utf8_lossy(&enc_out.stderr);
+        return Err(format!("{enc} encode failed (is it in your ffmpeg build?): {}", msg.lines().last().unwrap_or("")));
+    }
+    let dec = tool_cmd("ffmpeg")
+        .args(["-hide_banner", "-v", "error", "-i"])
+        .arg(&file)
+        .args(["-frames:v", "1", "-vf", &format!("scale={w}:{h}:flags=neighbor"), "-f", "rawvideo", "-pix_fmt", "rgba", "-"])
+        .stdin(Stdio::null())
+        .output();
+    let _ = std::fs::remove_file(&file);
+    let dec = dec.map_err(|e| e.to_string())?;
+    if dec.stdout.len() != (w * h * 4) as usize {
+        return Err(format!("{enc}: decode failed: {}", String::from_utf8_lossy(&dec.stderr).lines().last().unwrap_or("")));
+    }
+    let mut out = Buffer::new(w, h);
+    out.pixels = dec.stdout;
+    // Keep the original transparency.
+    for (o, s) in out.pixels.chunks_exact_mut(4).zip(buf.pixels.chunks_exact(4)) {
+        o[3] = s[3];
+    }
+    Ok(out)
 }

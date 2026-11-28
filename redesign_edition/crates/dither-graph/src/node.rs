@@ -2,7 +2,7 @@ use dither_core::dither::composite::CompositeMode;
 use dither_core::dither::error_diffusion::{self, Kernel};
 use dither_core::dither::expr::CompiledExpr;
 use dither_core::dither::filters::FlipRotateMode;
-use dither_core::dither::{audio, color, composite, crossmod, effects, fx, signals, tape, expr, filters, generators, glitch, halftone, lut, ordered, palette, patterns, quantize, random, sensors, wave};
+use dither_core::dither::{audio, color, composite, crossmod, effects, fx, fx_extra, signals, tape, expr, filters, generators, glitch, halftone, lut, ordered, palette, patterns, quantize, random, sensors, wave};
 use dither_core::{resize, Buffer};
 use rayon::prelude::*;
 
@@ -10,6 +10,16 @@ use crate::graph::InputRef;
 use std::sync::Arc;
 
 use crate::value::{ImageRef, ModulationMap, PatternMatrix, Value};
+
+/// The Codec Round-trip node needs ffmpeg, which lives in the app. The app
+/// registers this at startup: (picture, node settings) -> recompressed.
+pub type CodecFn = fn(&Buffer, &[f32; 8]) -> Result<Buffer, String>;
+static CODEC_HOOK: std::sync::OnceLock<CodecFn> = std::sync::OnceLock::new();
+
+/// Register the codec round-trip implementation (call once at startup).
+pub fn set_codec_hook(f: CodecFn) {
+    let _ = CODEC_HOOK.set(f);
+}
 
 #[derive(Debug)]
 pub enum NodeError {
@@ -93,6 +103,8 @@ pub enum NodeKind {
         input: Option<InputRef>,
         kernel: Kernel,
         serpentine: bool,
+        /// Tone space the error is spread in (0 sRGB, 1 linear, 2 L*, 3 OKLab).
+        space: u8,
     },
 
     /// Image -> Image. Per-pixel white-noise threshold.
@@ -600,7 +612,13 @@ pub enum NodeKind {
     /// that actually produces a `Palette` value (previously defined on
     /// `Value` but unused by anything). See
     /// `dither_core::dither::palette::extract_palette`.
-    PaletteExtract { input: Option<InputRef>, colors: u32 },
+    PaletteExtract {
+        input: Option<InputRef>,
+        colors: u32,
+        /// "Whole clip" mode: a montage of frames from across the video to
+        /// extract from instead of the current frame.
+        clip: Option<ImageRef>,
+    },
 
     /// Image -> Palette. Same median-cut extraction as `PaletteExtract`,
     /// but only over a square region centered on normalized `(x, y)` --
@@ -685,6 +703,8 @@ pub enum NodeKind {
         input: Option<InputRef>,
         radius: u32,
         mod_radius: Option<InputRef>,
+        /// 8 round sectors, blended (softer, painterly).
+        sectors8: bool,
     },
 
     /// Image -> Image. Radial pinch/bulge lens warp. `modulation` is an
@@ -847,14 +867,27 @@ pub enum NodeKind {
 
     /// Image -> Image. Four-plane CMYK halftone. See
     /// `dither_core::dither::effects::cmyk_halftone`.
-    CmykHalftone { input: Option<InputRef>, cell: u32 },
+    CmykHalftone {
+        input: Option<InputRef>,
+        cell: u32,
+        /// Misregistration: plate offset (px), screen angle error (deg), seed.
+        misreg: [f32; 3],
+    },
 
     /// Image -> Image. Riemersma (Hilbert-curve) error-diffusion dither.
     /// See `dither_core::dither::error_diffusion::riemersma`.
     RiemersmaDither { input: Option<InputRef> },
 
     FlowField { input: Option<InputRef>, spacing: u32, length: f32, invert: bool },
-    AsciiDither { input: Option<InputRef>, cell: u32, invert: bool },
+    AsciiDither {
+        input: Option<InputRef>,
+        cell: u32,
+        invert: bool,
+        /// Your own characters (empty = the built-in ramp).
+        chars: String,
+        /// Characters take the picture's colour.
+        colour: bool,
+    },
     GradientMap { input: Option<InputRef>, palette_input: Option<InputRef> },
     JpegGlitch { input: Option<InputRef>, quality: f32, block_shift: u32, corruption: f32, seed: u32 },
 
@@ -960,6 +993,9 @@ pub enum NodeKind {
         cell_count: u32,
         seed: u32,
         mod_cells: Option<InputRef>,
+        /// Outline width (px, 0 = none) and detail-adaptive cells (0..1).
+        outline: f32,
+        adaptive: f32,
     },
 
     /// Image -> Image. Crops to a normalized rectangle. See
@@ -1045,6 +1081,8 @@ pub enum NodeKind {
         held: Option<Buffer>,
         bloom_pair: Option<(Buffer, Buffer)>,
         capture: std::sync::Arc<std::sync::Mutex<MoshCapture>>,
+        /// Finer motion (small blocks + smooth interpolation).
+        dense: bool,
     },
 
     /// (a, b, mask image?, modulation?) -> Image. Blend-mode mix whose
@@ -1178,6 +1216,10 @@ pub enum NodeKind {
         text: String,
         time: f32,
         prev: Option<ImageRef>,
+        /// Previous *input* frame (Depth from Motion, Interlace combing).
+        prev_src: Option<ImageRef>,
+        /// Where this frame's input is stored for next time (see `prev_src`).
+        capture: Option<std::sync::Arc<std::sync::Mutex<MoshCapture>>>,
     },
 
     /// (image?) -> Palette. An edited swatch list; with `live`, unlocked
@@ -1443,9 +1485,12 @@ impl NodeKind {
                 Ok(Value::img(Buffer::from_bw_mask(img.width, img.height, &mask)))
             }
 
-            NodeKind::ErrorDiffusion { kernel, serpentine, .. } => {
+            NodeKind::ErrorDiffusion { kernel, serpentine, space, .. } => {
                 let img = expect_image(inputs, 0)?;
-                let gray = img.to_grayscale_f32();
+                let mut gray = img.to_grayscale_f32();
+                if *space != 0 {
+                    gray.par_iter_mut().for_each(|v| *v = fx_extra::tone_space(*v, *space));
+                }
                 let mask = error_diffusion::diffuse_ex(&gray, img.width, img.height, *kernel, *serpentine);
                 Ok(Value::img(Buffer::from_bw_mask(img.width, img.height, &mask)))
             }
@@ -1961,9 +2006,10 @@ impl NodeKind {
                 convert_value(value, *to, *cells_w, *cells_h, *render_width, *render_height, *palette_size)
             }
 
-            NodeKind::PaletteExtract { colors, .. } => {
+            NodeKind::PaletteExtract { colors, clip, .. } => {
                 let img = expect_image(inputs, 0)?;
-                Ok(Value::Palette(palette::extract_palette(&img, *colors)))
+                let src = clip.as_deref().unwrap_or(&img);
+                Ok(Value::Palette(palette::extract_palette(src, *colors)))
             }
 
             NodeKind::PaletteFromRegion { x, y, radius, colors, .. } => {
@@ -2026,10 +2072,13 @@ impl NodeKind {
                 Ok(Value::img(filters::mosaic(&img, cell)))
             }
 
-            NodeKind::Kuwahara { radius, .. } => {
+            NodeKind::Kuwahara { radius, sectors8, .. } => {
                 let img = expect_image(inputs, 0)?;
                 let s = modulation_scalar(inputs, 1)?.unwrap_or(1.0);
                 let r = ((*radius as f32) * s).round().max(1.0) as u32;
+                if *sectors8 {
+                    return Ok(Value::img(fx_extra::kuwahara8(&img, r)));
+                }
                 Ok(Value::img(filters::kuwahara(&img, r)))
             }
 
@@ -2123,10 +2172,13 @@ impl NodeKind {
                 Ok(Value::img(filters::bit_crush(&img, *bits, mod_slice(&mod_bits))))
             }
 
-            NodeKind::VoronoiCells { cell_count, seed, .. } => {
+            NodeKind::VoronoiCells { cell_count, seed, outline, adaptive, .. } => {
                 let img = expect_image(inputs, 0)?;
                 let s = modulation_scalar(inputs, 1)?.unwrap_or(1.0);
                 let cells = ((*cell_count as f32) * s).round().max(1.0) as u32;
+                if *outline > 0.0 || *adaptive > 0.0 {
+                    return Ok(Value::img(fx_extra::voronoi_ex(&img, cells, *seed, *outline, *adaptive)));
+                }
                 Ok(Value::img(filters::voronoi_cells(&img, cells, *seed)))
             }
 
@@ -2276,9 +2328,9 @@ impl NodeKind {
 
             NodeKind::BuiltinPalette { preset } => Ok(Value::Palette(palette::builtin_palette(*preset))),
 
-            NodeKind::CmykHalftone { cell, .. } => {
+            NodeKind::CmykHalftone { cell, misreg, .. } => {
                 let img = expect_image(inputs, 0)?;
-                Ok(Value::img(effects::cmyk_halftone(&img, *cell)))
+                Ok(Value::img(effects::cmyk_halftone_ex(&img, *cell, misreg[0], misreg[1], misreg[2] as u32)))
             }
 
             NodeKind::RiemersmaDither { .. } => {
@@ -2293,8 +2345,12 @@ impl NodeKind {
                 Ok(Value::img(effects::flow_field(&img, *spacing, *length, *invert)))
             }
 
-            NodeKind::AsciiDither { cell, invert, .. } => {
+            NodeKind::AsciiDither { cell, invert, chars, colour, .. } => {
                 let img = expect_image(inputs, 0)?;
+                if !chars.trim().is_empty() || *colour {
+                    let set = if chars.trim().is_empty() { " .:+o*#@" } else { chars.as_str() };
+                    return Ok(Value::img(fx_extra::ascii_custom(&img, *cell, *invert, set, *colour)));
+                }
                 Ok(Value::img(effects::ascii_dither(&img, *cell, *invert)))
             }
 
@@ -2309,10 +2365,9 @@ impl NodeKind {
                 Ok(Value::img(effects::jpeg_glitch(&img, *quality, *block_shift, *corruption, *seed)))
             }
 
-            NodeKind::Bypass { .. } => {
-                let img = expect_image(inputs, 0)?;
-                Ok(Value::Image(img))
-            }
+            // Passes its input through unchanged, whatever its type (a
+            // bypassed effect, or a reroute dot).
+            NodeKind::Bypass { .. } => inputs.first().cloned().flatten().ok_or(NodeError::MissingInput),
 
             NodeKind::Switch { use_b, .. } => {
                 // Pick the selected input; fall back to the other if the
@@ -2421,6 +2476,7 @@ impl NodeKind {
                 held,
                 bloom_pair,
                 capture,
+                dense,
                 ..
             } => {
                 use crossmod::MoshVariant as V;
@@ -2467,12 +2523,13 @@ impl NodeKind {
                     let accel = |a: &[f32], b: &[f32], w: u32, h: u32, blk: u32, s: i32, st: u32| {
                         gpu.and_then(|g| g.motion_search(a, b, w, h, blk, s, st))
                     };
-                    let field = crossmod::motion_vectors_with(&p0, &p1, *block, *search, &accel);
+                    let blk = if *dense { (*block / 4).max(2) } else { *block };
+                    let field = crossmod::motion_vectors_with(&p0, &p1, blk, *search, &accel);
                     let params = crossmod::MoshParams {
                         amplify: *amplify,
                         residual: *residual,
                         heal: *heal,
-                        smooth: *variant == V::Smear,
+                        smooth: *variant == V::Smear || *dense,
                     };
                     crossmod::mosh_apply(held, &img, &field, &p0, &p1, &params)
                 };
@@ -2601,16 +2658,36 @@ impl NodeKind {
                 Ok(Value::Palette(out))
             }
 
-            NodeKind::Fx { kind, params, text, time, prev, .. } => {
+            NodeKind::Fx { kind, params, text, time, prev, prev_src, capture, .. } => {
                 let img = expect_image(inputs, 0)?;
                 let guide = optional_image(inputs, 1)?;
+                if let Some(c) = capture {
+                    if let Ok(mut c) = c.lock() {
+                        c.src = Some(Buffer::clone(&img));
+                        c.active = true;
+                    }
+                }
+                if *kind == fx::FxKind::CodecRoundtrip {
+                    return match CODEC_HOOK.get() {
+                        Some(f) => f(&img, params).map(Value::img).map_err(NodeError::Expression),
+                        None => Ok(Value::Image(img)),
+                    };
+                }
+                if *kind == fx::FxKind::Shader {
+                    // Needs the GPU; without one the picture passes through.
+                    return match gpu.and_then(|g| g.custom_shader(&img, text, params, *time)) {
+                        Some(Ok(b)) => Ok(Value::img(b)),
+                        Some(Err(e)) => Err(NodeError::Expression(format!("Shader: {e}"))),
+                        None => Ok(Value::Image(img)),
+                    };
+                }
                 let blur = |b: &Buffer, r: u32| gpu.and_then(|g| g.box_blur(b, r)).unwrap_or_else(|| filters::box_blur(b, r));
                 if *kind == fx::FxKind::MaskMerge {
                     let mask = optional_image(inputs, 2)?;
                     let source = optional_image(inputs, 3)?;
                     return Ok(Value::img(fx::mask_merge(&img, guide.as_deref(), mask.as_deref(), source.as_deref(), params, &blur)));
                 }
-                Ok(Value::img(fx::run_with(*kind, &img, guide.as_deref(), params, text, *time, prev.as_deref(), &blur)))
+                Ok(Value::img(fx::run_with(*kind, &img, guide.as_deref(), params, text, *time, prev.as_deref(), prev_src.as_deref(), &blur)))
             }
 
             NodeKind::ScanJitter { band, amount, flicker, frame, seed, .. } => {

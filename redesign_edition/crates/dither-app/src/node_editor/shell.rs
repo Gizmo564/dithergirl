@@ -53,6 +53,7 @@ pub(super) enum Cmd {
     GoToStart,
     PreRender,
     LoadVideo,
+    LoadVideoProxy(u32),
     LoadVideoB,
     LoadSoundtrack,
     RenderVideo,
@@ -67,6 +68,9 @@ pub(super) enum Cmd {
     AddNode(EditorNodeTemplate),
     JumpTo(ene::NodeId),
     Help(HelpPage),
+    AbStore(usize),
+    AbSwitch,
+    RenderQueue,
 }
 
 /// Fixed entries of the palette's "Actions" section: (label, keys, command).
@@ -81,10 +85,16 @@ fn palette_actions() -> Vec<(&'static str, &'static str, Cmd)> {
         ("Bake 3D LUT...", "", Cmd::BakeLut),
         ("Batch process a folder...", "", Cmd::App(AppAction::BatchFolder)),
         ("Load video...", "", Cmd::LoadVideo),
+        ("Load video as proxy (half size)...", "", Cmd::LoadVideoProxy(2)),
+        ("Load video as proxy (quarter size)...", "", Cmd::LoadVideoProxy(4)),
         ("Load video B...", "", Cmd::LoadVideoB),
         ("Load soundtrack...", "", Cmd::LoadSoundtrack),
         ("Render video...", "", Cmd::RenderVideo),
         ("Render animation...", "", Cmd::RenderAnimation),
+        ("Render queue...", "", Cmd::RenderQueue),
+        ("Store graph as A", "", Cmd::AbStore(0)),
+        ("Store graph as B", "", Cmd::AbStore(1)),
+        ("Flip between A and B", "\\", Cmd::AbSwitch),
         ("Play / pause", "Shift+Space", Cmd::Play),
         ("Pre-render for smooth playback", "", Cmd::PreRender),
         ("Undo", "Cmd+Z", Cmd::Undo),
@@ -243,6 +253,15 @@ impl NodeEditorScreen {
                     if item(ui, "Load Video...", "", true) {
                         cmds.push(Cmd::LoadVideo);
                     }
+                    ui.menu_button("Load Video as Proxy", |ui| {
+                        ui.label(egui::RichText::new("Edit on a smaller copy; Render Video still uses the full-size original.").small().weak());
+                        if item(ui, "Half size...", "", true) {
+                            cmds.push(Cmd::LoadVideoProxy(2));
+                        }
+                        if item(ui, "Quarter size...", "", true) {
+                            cmds.push(Cmd::LoadVideoProxy(4));
+                        }
+                    });
                     if item(ui, "Load Video B...", "", true) {
                         cmds.push(Cmd::LoadVideoB);
                     }
@@ -322,6 +341,16 @@ impl NodeEditorScreen {
                         cmds.push(Cmd::CompareSelected);
                     }
                     ui.separator();
+                    if item(ui, "Store as A", "", true) {
+                        cmds.push(Cmd::AbStore(0));
+                    }
+                    if item(ui, "Store as B", "", true) {
+                        cmds.push(Cmd::AbStore(1));
+                    }
+                    if item(ui, "Flip A / B", "\\", self.ab.iter().any(|a| a.is_some())) {
+                        cmds.push(Cmd::AbSwitch);
+                    }
+                    ui.separator();
                     if item(ui, "Templates...", "", true) {
                         cmds.push(Cmd::Templates);
                     }
@@ -348,6 +377,12 @@ impl NodeEditorScreen {
                     }
                     if ui.checkbox(&mut self.wire_anim, "Animated wires on selection").changed() {
                         set_setting("wire_anim", serde_json::json!(self.wire_anim));
+                    }
+                    if ui
+                        .checkbox(&mut self.seed_lock, "Lock seeds when randomising")
+                        .changed()
+                    {
+                        set_setting("seed_lock", serde_json::json!(self.seed_lock));
                     }
                     ui.separator();
                     ui.checkbox(&mut self.preview_popout, "Pop-out preview window");
@@ -389,6 +424,9 @@ impl NodeEditorScreen {
                     }
                     if item(ui, "Render Animation...", "", !busy) {
                         cmds.push(Cmd::RenderAnimation);
+                    }
+                    if item(ui, "Render Queue...", "", true) {
+                        cmds.push(Cmd::RenderQueue);
                     }
                     ui.menu_button("Render Size", |ui| {
                         for (v, l) in [(1u32, "Full"), (2, "1/2 (about 4x faster)"), (3, "1/3"), (4, "1/4")] {
@@ -508,6 +546,10 @@ impl NodeEditorScreen {
         if comma {
             self.settings_open = !self.settings_open;
         }
+        // \ flips between the A and B snapshots (not while typing).
+        if !ctx.egui_wants_keyboard_input() && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Backslash)) {
+            self.ab_switch(ctx);
+        }
     }
 
     // ------------------------------------------------------------------
@@ -583,7 +625,8 @@ impl NodeEditorScreen {
                 }
             }
             Cmd::PreRender => self.start_prerender(),
-            Cmd::LoadVideo => {
+            Cmd::LoadVideo | Cmd::LoadVideoProxy(_) => {
+                self.video_proxy = if let Cmd::LoadVideoProxy(p) = cmd { p.max(1) } else { 1 };
                 if let Some(path) = rfd::FileDialog::new()
                     .add_filter("Video", &["mp4", "mov", "mkv", "avi", "webm", "m4v"])
                     .pick_file()
@@ -695,6 +738,9 @@ impl NodeEditorScreen {
                     self.state.selected_nodes = vec![id];
                 }
             }
+            Cmd::AbStore(slot) => self.ab_store(slot.min(1)),
+            Cmd::AbSwitch => self.ab_switch(ctx),
+            Cmd::RenderQueue => self.queue_open = true,
             Cmd::Help(p) => {
                 self.help_search.clear();
                 self.help_page = Some(p);
@@ -1051,6 +1097,8 @@ impl NodeEditorScreen {
             ui.add_space(4.0);
             let search = self.library_search.trim().to_lowercase();
             egui::ScrollArea::vertical().show(ui, |ui| {
+                self.custom_section(ctx, ui);
+                ui.add_space(6.0);
                 for category in NodeCategory::ALL {
                     let members: Vec<EditorNodeTemplate> = EditorNodeTemplate::listed()
                         .filter(|t| t.category() == category)
@@ -1286,7 +1334,9 @@ impl NodeEditorScreen {
                 let c = category_color(t.category(), self.theme);
                 tracks.push(Track { label: t.label().to_owned(), value: String::new(), color: c, kind: 0, node: Some(id), driver: 0 });
                 for (k, d) in n.user_data.drivers.iter().enumerate() {
-                    let v = if d.keys.is_empty() {
+                    let v = if !d.expr.trim().is_empty() {
+                        "formula".to_owned()
+                    } else if d.keys.is_empty() {
                         "modulated".to_owned()
                     } else {
                         format!("{:.2}", interp_keys(&d.keys, self.current_time, d.ease))
@@ -1534,7 +1584,8 @@ impl NodeEditorScreen {
         let accent = ctx.global_style().visuals.selection.stroke.color;
         let time = ctx.input(|i| i.time) as f32;
         let mut animating = false;
-        let mut shapes: Vec<egui::Shape> = Vec::new();
+        // Frames go first so they sit under the wires and nodes.
+        let mut shapes: Vec<egui::Shape> = self.frame_shapes(ctx, layer, clip);
         for (src, dst, color, input, output) in wires.iter() {
             let a = self.state.graph.outputs.get(*output).map(|o| o.node);
             let b = self.state.graph.inputs.get(*input).map(|i| i.node);

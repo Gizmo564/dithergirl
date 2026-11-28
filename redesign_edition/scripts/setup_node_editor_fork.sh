@@ -61,6 +61,8 @@ after = (
     + indent + "{\n"
     + indent + "    let frame = (ui.layer_id(), wire_slot, ui.clip_rect(), self.pan_zoom.zoom, std::sync::Arc::new(wires));\n"
     + indent + "    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(\"ene_wire_frame\"), frame));\n"
+    + indent + "    let rects = std::sync::Arc::new(node_rects.clone());\n"
+    + indent + "    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(\"ene_node_rects\"), rects));\n"
     + indent + "}"
 )
 s = (s[:line_start]

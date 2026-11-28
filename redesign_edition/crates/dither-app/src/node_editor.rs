@@ -31,13 +31,14 @@ use dither_graph as dgraph;
 use egui_node_editor as ene;
 use serde::{Deserialize, Serialize};
 
-use crate::project::{ParamDriver, ProjectConnection, ProjectFile, ProjectNode};
+use crate::project::{FrameBox, ParamDriver, ProjectConnection, ProjectFile, ProjectNode};
 // `NodeTemplateTrait` provides `node_graph_label`/`user_data`/`build_node`,
 // which `add_node_from_template` below calls directly on an
 // `EditorNodeTemplate` value (outside of any context where the trait is
 // already in scope via `ene::` qualification) -- needs an explicit import.
 use egui_node_editor::NodeTemplateTrait;
 
+mod extras;
 mod help;
 mod shell;
 
@@ -441,11 +442,27 @@ pub enum EditorNodeTemplate {
     KeyMask,
     MaskMath,
     LumaMask,
+    ChromaSubsample,
+    DctCrush,
+    WaveletCrush,
+    StreamDamage,
+    BitRot,
+    Interlace,
+    Aliasing,
+    CodecRoundtrip,
+    Stipple,
+    DepthFromMotion,
+    CustomKernel,
+    ThresholdMap,
+    Shader,
     ScopeLines,
+    RerouteImage,
+    RerouteMask,
+    RerouteModulation,
 }
 
 impl EditorNodeTemplate {
-    pub const ALL: [EditorNodeTemplate; 151] = [
+    pub const ALL: [EditorNodeTemplate; 167] = [
         EditorNodeTemplate::ImageInput,
         EditorNodeTemplate::Grayscale,
         EditorNodeTemplate::BayerPattern,
@@ -597,10 +614,29 @@ impl EditorNodeTemplate {
         EditorNodeTemplate::KeyMask,
         EditorNodeTemplate::MaskMath,
         EditorNodeTemplate::LumaMask,
+        EditorNodeTemplate::ChromaSubsample,
+        EditorNodeTemplate::DctCrush,
+        EditorNodeTemplate::WaveletCrush,
+        EditorNodeTemplate::StreamDamage,
+        EditorNodeTemplate::BitRot,
+        EditorNodeTemplate::Interlace,
+        EditorNodeTemplate::Aliasing,
+        EditorNodeTemplate::CodecRoundtrip,
+        EditorNodeTemplate::Stipple,
+        EditorNodeTemplate::DepthFromMotion,
+        EditorNodeTemplate::CustomKernel,
+        EditorNodeTemplate::ThresholdMap,
+        EditorNodeTemplate::Shader,
+        EditorNodeTemplate::RerouteImage,
+        EditorNodeTemplate::RerouteMask,
+        EditorNodeTemplate::RerouteModulation,
     ];
 
     fn label(&self) -> &'static str {
         match self {
+            EditorNodeTemplate::RerouteImage => "Reroute (image)",
+            EditorNodeTemplate::RerouteMask => "Reroute (mask)",
+            EditorNodeTemplate::RerouteModulation => "Reroute (modulation)",
             EditorNodeTemplate::ImageInput => "Image Input",
             EditorNodeTemplate::Grayscale => "Grayscale",
             EditorNodeTemplate::BayerPattern => "Bayer Pattern",
@@ -750,6 +786,19 @@ impl EditorNodeTemplate {
             EditorNodeTemplate::KeyMask => "Key Mask (Luma / Colour)",
             EditorNodeTemplate::MaskMath => "Mask Math",
             EditorNodeTemplate::LumaMask => "Luma Mask (from image)",
+            EditorNodeTemplate::ChromaSubsample => "Chroma Subsampling",
+            EditorNodeTemplate::DctCrush => "DCT Crush (JPEG blocks)",
+            EditorNodeTemplate::WaveletCrush => "Wavelet Crush",
+            EditorNodeTemplate::StreamDamage => "Stream Damage",
+            EditorNodeTemplate::BitRot => "Bit Rot",
+            EditorNodeTemplate::Interlace => "Interlace",
+            EditorNodeTemplate::Aliasing => "Aliasing / Moiré",
+            EditorNodeTemplate::CodecRoundtrip => "Codec Round-trip",
+            EditorNodeTemplate::Stipple => "Stipple",
+            EditorNodeTemplate::DepthFromMotion => "Depth from Motion",
+            EditorNodeTemplate::CustomKernel => "Custom Kernel",
+            EditorNodeTemplate::ThresholdMap => "Custom Threshold Map",
+            EditorNodeTemplate::Shader => "Shader (WGSL)",
             EditorNodeTemplate::ScopeLines => "Scope Lines",
             EditorNodeTemplate::Convert => "Convert",
         }
@@ -759,6 +808,9 @@ impl EditorNodeTemplate {
     /// purpose is visible before it's dragged onto the canvas.
     fn description(&self) -> &'static str {
         match self {
+            EditorNodeTemplate::RerouteImage | EditorNodeTemplate::RerouteMask | EditorNodeTemplate::RerouteModulation => {
+                "A small pass-through dot for tidying wires: whatever goes in comes out unchanged."
+            }
             EditorNodeTemplate::ImageInput => "Loads a source image. Every graph starts here.",
             EditorNodeTemplate::Grayscale => "Desaturates to luminance (Rec. 601 weights).",
             EditorNodeTemplate::BayerPattern => "Generates a tileable Bayer threshold matrix.",
@@ -913,6 +965,19 @@ impl EditorNodeTemplate {
             EditorNodeTemplate::MaskMerge => "Combine two chains by a mask: 'inside' shows where the mask is white, 'outside' where it is black. Leave mask empty and wire the original picture to 'source' for an automatic cut-out. Feather, grow/shrink, invert, amount; 'view' shows the mask or each layer. Tip: every effect node also has its own 'effect mask' input.",
             EditorNodeTemplate::KeyMask => "Makes a mask from a range of brightness, hue, saturation or one colour channel (luma key / colour key). Wire it into any node's 'effect mask' input, Mask Merge or Mask Math.",
             EditorNodeTemplate::LumaMask => "The classic mask from an image: white areas get the full effect, black none, greys in between. Pick brightness or one channel, set black / white points, bend the greys, soften and invert. Turns any picture into a Mask wire.",
+            EditorNodeTemplate::ChromaSubsample => "Digital-video colour bleed: colour is stored at lower resolution than brightness (4:2:2, 4:2:0, 4:1:1), so colours smear and step at edges. Shift misaligns the colour like a bad cable.",
+            EditorNodeTemplate::DctCrush => "Real JPEG maths: every 8x8 block is turned into frequencies and quantised. Low quality gives blocks and ringing; 'drop detail' throws away the finest frequencies; colour can be crushed separately.",
+            EditorNodeTemplate::WaveletCrush => "JPEG 2000-style damage: instead of blocks, detail melts into soft smears and ringing at several scales.",
+            EditorNodeTemplate::StreamDamage => "A damaged video stream: macroblocks freeze, slide, repeat or turn grey, and the damage builds until the next clean keyframe (packet-loss look). Best on video; on a still the damage is instant.",
+            EditorNodeTemplate::BitRot => "Saves the frame as real JPEG bytes, flips random bits, then decodes whatever survives: colour shifts, smeared stripes, broken blocks. Unpredictable by design; change the seed for another result.",
+            EditorNodeTemplate::Interlace => "Old video fields gone wrong: combing between frames, a dropped field (line doubling), swapped fields or a shifted field.",
+            EditorNodeTemplate::Aliasing => "Samples the picture on a coarse grid with no smoothing, so fine patterns turn into shimmering moiré bands. A slightly rotated grid gives the biggest bands.",
+            EditorNodeTemplate::CodecRoundtrip => "Really encodes the frame with ffmpeg (H.264, HEVC, MPEG-2, MPEG-4, MJPEG or VP8) at very low quality and decodes it again, for authentic codec artifacts. Slower than other nodes; needs ffmpeg.",
+            EditorNodeTemplate::Stipple => "Pen-and-ink stippling: evenly spread dots, denser in dark areas. Pairs well with Plotter SVG export.",
+            EditorNodeTemplate::DepthFromMotion => "A rough depth mask from how much each area moves between frames (moving = near = white). A guess from motion, not real depth; outputs a Mask. Needs video or animation.",
+            EditorNodeTemplate::CustomKernel => "Type your own error-diffusion weights (numbers after the * on its row and on the rows below, e.g. Floyd-Steinberg is '* 7 / 3 5 1') or switch to convolution and type a blur / sharpen grid.",
+            EditorNodeTemplate::ThresholdMap => "Type your own ordered-dither tile: rows of numbers, low numbers turn on first. The default is a 4x4 Bayer matrix.",
+            EditorNodeTemplate::Shader => "Write your own per-pixel GPU effect in WGSL: edit the effect() function. Sliders p0-p7 are read with P(0u)..P(7u). Needs the GPU (Settings); without it the picture passes through. Compile errors show in the status line.",
             EditorNodeTemplate::MaskMath => "Combine and refine masks: add, intersect, subtract, difference or multiply mask A with mask B, then tighten (black / white point), grow / shrink, feather and invert.",
             EditorNodeTemplate::CoherentDiffusion => "Error diffusion with memory between frames: positive memory keeps dots still (calm video dither), negative makes them crawl and boil on purpose.",
             EditorNodeTemplate::ScopeLines => "Oscilloscope traces across the frame, bent by the picture and/or sine waves. Animate 'amplitude' from Audio Reactive or Beat Pulse for audio-to-image.",
@@ -934,6 +999,7 @@ impl EditorNodeTemplate {
     /// reading `egui_node_editor`'s internal port-name fields directly).
     fn ports(&self) -> (&'static [&'static str], &'static [&'static str]) {
         match self {
+            EditorNodeTemplate::RerouteImage | EditorNodeTemplate::RerouteMask | EditorNodeTemplate::RerouteModulation => (&["in"], &["out"]),
             EditorNodeTemplate::ImageInput => (&[], &["image"]),
             EditorNodeTemplate::Grayscale => (&["image"], &["image"]),
             EditorNodeTemplate::BayerPattern => (&[], &["pattern"]),
@@ -1074,6 +1140,19 @@ impl EditorNodeTemplate {
             EditorNodeTemplate::KeyMask => (&["image"], &["image"]),
             EditorNodeTemplate::MaskMath => (&["a", "b"], &["image"]),
             EditorNodeTemplate::LumaMask => (&["image"], &["image"]),
+            EditorNodeTemplate::ChromaSubsample => (&["image"], &["image"]),
+            EditorNodeTemplate::DctCrush => (&["image"], &["image"]),
+            EditorNodeTemplate::WaveletCrush => (&["image"], &["image"]),
+            EditorNodeTemplate::StreamDamage => (&["image"], &["image"]),
+            EditorNodeTemplate::BitRot => (&["image"], &["image"]),
+            EditorNodeTemplate::Interlace => (&["image"], &["image"]),
+            EditorNodeTemplate::Aliasing => (&["image"], &["image"]),
+            EditorNodeTemplate::CodecRoundtrip => (&["image"], &["image"]),
+            EditorNodeTemplate::Stipple => (&["image"], &["image"]),
+            EditorNodeTemplate::DepthFromMotion => (&["image"], &["image"]),
+            EditorNodeTemplate::CustomKernel => (&["image"], &["image"]),
+            EditorNodeTemplate::ThresholdMap => (&["image"], &["image"]),
+            EditorNodeTemplate::Shader => (&["image"], &["image"]),
             // Port names stay fixed ("input"/"output") even though their
             // *types* are chosen at runtime via dropdowns -- see
             // `retype_input_port`/`retype_output_port`.
@@ -1117,6 +1196,19 @@ impl EditorNodeTemplate {
             EditorNodeTemplate::KeyMask => K::KeyMask,
             EditorNodeTemplate::MaskMath => K::MaskMath,
             EditorNodeTemplate::LumaMask => K::LumaMask,
+            EditorNodeTemplate::ChromaSubsample => K::ChromaSubsample,
+            EditorNodeTemplate::DctCrush => K::DctCrush,
+            EditorNodeTemplate::WaveletCrush => K::WaveletCrush,
+            EditorNodeTemplate::StreamDamage => K::StreamDamage,
+            EditorNodeTemplate::BitRot => K::BitRot,
+            EditorNodeTemplate::Interlace => K::Interlace,
+            EditorNodeTemplate::Aliasing => K::Aliasing,
+            EditorNodeTemplate::CodecRoundtrip => K::CodecRoundtrip,
+            EditorNodeTemplate::Stipple => K::Stipple,
+            EditorNodeTemplate::DepthFromMotion => K::DepthFromMotion,
+            EditorNodeTemplate::CustomKernel => K::CustomKernel,
+            EditorNodeTemplate::ThresholdMap => K::ThresholdMap,
+            EditorNodeTemplate::Shader => K::Shader,
             EditorNodeTemplate::ScopeLines => K::ScopeLines,
             _ => return None,
         })
@@ -1173,6 +1265,8 @@ impl EditorNodeTemplate {
                 | EditorNodeTemplate::KeyMask
                 | EditorNodeTemplate::MaskMath
                 | EditorNodeTemplate::LumaMask
+                | EditorNodeTemplate::DepthFromMotion
+                | EditorNodeTemplate::RerouteMask
         )
     }
 
@@ -1181,6 +1275,7 @@ impl EditorNodeTemplate {
         port == EFFECT_MASK_PORT
             || (port == "mask" && matches!(self, EditorNodeTemplate::MaskMerge | EditorNodeTemplate::ModMix))
             || (matches!(self, EditorNodeTemplate::MaskMath) && (port == "a" || port == "b"))
+            || (port == "in" && matches!(self, EditorNodeTemplate::RerouteMask))
     }
 
     fn primary_input_port(&self) -> &'static str {
@@ -1197,6 +1292,7 @@ impl EditorNodeTemplate {
         use EditorNodeTemplate as T;
         use NodeCategory as C;
         match self {
+            T::RerouteImage | T::RerouteMask | T::RerouteModulation => C::Utility,
             // Nodes with no image input that originate a signal.
             T::ImageInput | T::Checkerboard | T::Gradient | T::Bars | T::SolidColor | T::Number => {
                 C::Sources
@@ -1264,7 +1360,8 @@ impl EditorNodeTemplate {
             T::ChromaticAberration => C::Glitch,
             T::Bloom => C::Stylize,
             T::ExtractChannel | T::CombineChannels => C::ColorTone,
-            T::CmykHalftone | T::RiemersmaDither | T::FlowField | T::AsciiDither | T::JpegGlitch | T::LineContour => C::Dither,
+            T::CmykHalftone | T::RiemersmaDither | T::FlowField | T::AsciiDither | T::LineContour => C::Dither,
+            T::JpegGlitch => C::Compression,
             T::GradientMap => C::ColorTone,
             T::BuiltinPalette => C::Palette,
             T::Blend | T::Composite | T::Split | T::MathExpr | T::Switch => C::Combine,
@@ -1302,6 +1399,10 @@ impl EditorNodeTemplate {
             T::ParticleFlow => C::Stylize,
             T::CoherentDiffusion => C::Dither,
             T::MaskMerge | T::KeyMask | T::MaskMath | T::LumaMask => C::Masks,
+            T::ChromaSubsample | T::DctCrush | T::WaveletCrush | T::StreamDamage | T::BitRot | T::Interlace | T::Aliasing | T::CodecRoundtrip => C::Compression,
+            T::Stipple => C::Dither,
+            T::DepthFromMotion => C::Masks,
+            T::CustomKernel | T::ThresholdMap | T::Shader => C::Advanced,
             T::ScopeLines => C::Stylize,
             T::Convert => C::Utility,
         }
@@ -1372,13 +1473,15 @@ pub enum NodeCategory {
     Modulation,
     Combine,
     Masks,
+    Compression,
+    Advanced,
     Utility,
     Output,
 }
 
 impl NodeCategory {
     /// Display order in the Node Library panel.
-    pub const ALL: [NodeCategory; 13] = [
+    pub const ALL: [NodeCategory; 15] = [
         NodeCategory::Sources,
         NodeCategory::Patterns,
         NodeCategory::Dither,
@@ -1390,6 +1493,8 @@ impl NodeCategory {
         NodeCategory::Modulation,
         NodeCategory::Combine,
         NodeCategory::Masks,
+        NodeCategory::Compression,
+        NodeCategory::Advanced,
         NodeCategory::Utility,
         NodeCategory::Output,
     ];
@@ -1407,6 +1512,8 @@ impl NodeCategory {
             NodeCategory::Modulation => "Modulation",
             NodeCategory::Combine => "Combine",
             NodeCategory::Masks => "Masks",
+            NodeCategory::Compression => "Compression & Errors",
+            NodeCategory::Advanced => "Advanced",
             NodeCategory::Utility => "Utility",
             NodeCategory::Output => "Output",
         }
@@ -1725,6 +1832,17 @@ pub struct EditorNodeData {
     /// Any bypassable node: when true, this node passes its input through
     /// unchanged (see `is_bypassable` / the build bridge).
     pub bypassed: bool,
+    /// Extra settings added to existing nodes (see `ext_params`).
+    pub xp: [f32; 8],
+    /// ASCII Dither: your own characters (empty = built-in ramp).
+    pub ascii_chars: String,
+    /// "Apply to" (right-click): 0 everything, else keep one colour component
+    /// of the result (see `fx_extra::APPLY_TO`).
+    pub apply_to: u8,
+    /// The "effect mask" input has been added to this node.
+    pub effect_mask_on: bool,
+    /// Show the Animate / Randomise panels (right-click > Animate settings).
+    pub show_drivers: bool,
     /// Effect mask (any effect node): when a mask is wired into the node's
     /// "effect mask" input, the effect only shows where the mask is white.
     pub effect_mask_invert: bool,
@@ -2043,6 +2161,8 @@ pub enum EditorResponse {
     SetLineNoise(ene::NodeId, [f32; 4], u32),
     /// Toggle a node's Bypass (pass input straight through).
     SetBypass(ene::NodeId, bool),
+    /// Extra settings + ASCII characters (see `ext_params`).
+    SetXp(ene::NodeId, [f32; 8], String),
     /// invert, feather (px), amount
     SetEffectMask(ene::NodeId, bool, f32, f32),
     /// Switch node: false = pass A, true = pass B.
@@ -2243,28 +2363,47 @@ impl ene::NodeDataTrait for EditorNodeData {
         // straight through (see the build bridge in `reevaluate_scaled`),
         // so you can A/B a block in or out without unwiring it. Shown only
         // on nodes it makes sense for (image transforms).
-        if self.template.is_bypassable() {
-            let mut bypassed = self.bypassed;
-            if ui
-                .checkbox(&mut bypassed, "Bypass")
-                .on_hover_text("Skip this node -- pass its input straight through. Toggle blocks in/out without rewiring.")
-                .changed()
-            {
-                responses.push(ene::NodeResponse::User(EditorResponse::SetBypass(node_id, bypassed)));
+        // Bypass lives in the right-click menu; just say when it's on.
+        if self.bypassed {
+            ui.label(egui::RichText::new("bypassed (right-click to turn off)").small().weak());
+        }
+        if self.apply_to > 0 {
+            let name = dither_core::dither::fx_extra::APPLY_TO.get(self.apply_to as usize).copied().unwrap_or("");
+            ui.label(egui::RichText::new(format!("applies to: {name}")).small().weak());
+        }
+
+        // Extra settings added to existing nodes.
+        let ext = ext_params(self.template);
+        if !ext.is_empty() {
+            let mut xp = self.xp;
+            let mut chars = self.ascii_chars.clone();
+            let mut changed = false;
+            for (i, spec) in ext.iter().enumerate() {
+                let r = if spec.int {
+                    let mut n = xp[i].round() as i32;
+                    let r = ui.add(egui::DragValue::new(&mut n).range(spec.min as i32..=spec.max as i32).prefix(format!("{} ", spec.name)));
+                    if r.changed() {
+                        xp[i] = n as f32;
+                    }
+                    r
+                } else {
+                    ui.add(egui::Slider::new(&mut xp[i], spec.min..=spec.max).text(spec.name))
+                };
+                changed |= if spec.help.is_empty() { r } else { r.on_hover_text(spec.help) }.changed();
             }
-            if self.bypassed {
-                ui.label(egui::RichText::new("(bypassed)").small().weak());
+            if self.template == EditorNodeTemplate::AsciiDither {
+                changed |= ui
+                    .add(egui::TextEdit::singleline(&mut chars).hint_text("your characters, e.g.  .:-=+*#%@").desired_width(190.0 * z))
+                    .on_hover_text("Leave empty for the built-in ramp. Letters, digits and most symbols work; they're sorted light to dark automatically.")
+                    .changed();
+            }
+            if changed {
+                responses.push(ene::NodeResponse::User(EditorResponse::SetXp(node_id, xp, chars)));
             }
         }
 
         // Effect mask controls, shown once a mask is wired in.
-        let mask_wired = self.template.has_effect_mask()
-            && _graph
-                .nodes
-                .get(node_id)
-                .and_then(|n| n.get_input(EFFECT_MASK_PORT).ok())
-                .is_some_and(|input| _graph.connections.get(input).is_some());
-        if mask_wired {
+        if self.effect_mask_on && self.template.has_effect_mask() {
             let (mut inv, mut feather, mut amount) = (self.effect_mask_invert, self.effect_mask_feather, self.effect_mask_amount);
             let mut changed = false;
             ui.horizontal(|ui| {
@@ -2280,7 +2419,7 @@ impl ene::NodeDataTrait for EditorNodeData {
 
         // Parameter drivers ("animate any setting"), shown on selected nodes.
         let driver_fields = self.template.driver_fields();
-        if !driver_fields.is_empty() && (user_state.selected.contains(&node_id) || !self.drivers.is_empty()) {
+        if !driver_fields.is_empty() && (self.show_drivers || !self.drivers.is_empty()) {
             let mut drivers = self.drivers.clone();
             let mut changed = false;
             egui::CollapsingHeader::new(format!("Animate settings ({})", drivers.len()))
@@ -2313,10 +2452,23 @@ impl ene::NodeDataTrait for EditorNodeData {
                                     changed |= ui.selectable_value(&mut d.source_uid, *u, l.as_str()).changed();
                                 }
                             });
+                        changed |= ui
+                            .add(
+                                egui::TextEdit::singleline(&mut d.expr)
+                                    .hint_text("or a formula: sin(t*6.28)*0.5+0.5")
+                                    .font(egui::TextStyle::Monospace)
+                                    .desired_width(200.0 * node_zoom(ui)),
+                            )
+                            .on_hover_text("A formula replaces the source. t = 0..1 through the timeline, x = seconds, y = frame number. Functions: sin cos abs sqrt floor ceil min max pow clamp. The 0..1 result sweeps from 'from' to 'to'.")
+                            .changed();
                         if d.keys.is_empty() {
                             ui.horizontal(|ui| {
                                 changed |= ui.add(egui::DragValue::new(&mut d.min).speed(0.01).prefix("from ")).changed();
                                 changed |= ui.add(egui::DragValue::new(&mut d.max).speed(0.01).prefix("to ")).changed();
+                                changed |= ui
+                                    .add(egui::DragValue::new(&mut d.curve).speed(0.02).range(0.1..=8.0).prefix("curve "))
+                                    .on_hover_text("1 = straight. Above 1 the setting stays low longer; below 1 it rises quickly.")
+                                    .changed();
                             });
                         }
                         // Keyframes: set the node's slider, move the timeline,
@@ -2381,6 +2533,8 @@ impl ene::NodeDataTrait for EditorNodeData {
                             max: if cur == 0.0 { 1.0 } else { cur * 2.0 },
                             keys: Vec::new(),
                             ease: 0,
+                            expr: String::new(),
+                            curve: 1.0,
                         });
                         changed = true;
                     }
@@ -2396,7 +2550,7 @@ impl ene::NodeDataTrait for EditorNodeData {
                 responses.push(ene::NodeResponse::User(EditorResponse::SetDrivers(node_id, drivers)));
             }
         }
-        if !driver_fields.is_empty() && user_state.selected.contains(&node_id) {
+        if !driver_fields.is_empty() && self.show_drivers {
             egui::CollapsingHeader::new("Randomise")
                 .id_salt(("randomise", node_id))
                 .show(ui, |ui| {
@@ -3968,6 +4122,19 @@ impl ene::NodeDataTrait for EditorNodeData {
             | EditorNodeTemplate::KeyMask
             | EditorNodeTemplate::MaskMath
             | EditorNodeTemplate::LumaMask
+            | EditorNodeTemplate::ChromaSubsample
+            | EditorNodeTemplate::DctCrush
+            | EditorNodeTemplate::WaveletCrush
+            | EditorNodeTemplate::StreamDamage
+            | EditorNodeTemplate::BitRot
+            | EditorNodeTemplate::Interlace
+            | EditorNodeTemplate::Aliasing
+            | EditorNodeTemplate::CodecRoundtrip
+            | EditorNodeTemplate::Stipple
+            | EditorNodeTemplate::DepthFromMotion
+            | EditorNodeTemplate::CustomKernel
+            | EditorNodeTemplate::ThresholdMap
+            | EditorNodeTemplate::Shader
             | EditorNodeTemplate::ScopeLines => {
                 let kind = self.template.fx_kind().unwrap_or(dither_core::dither::fx::FxKind::LineTaper);
                 let mut v = self.fx;
@@ -4018,10 +4185,15 @@ impl ene::NodeDataTrait for EditorNodeData {
                     let resp = if spec.help.is_empty() { resp } else { resp.on_hover_text(spec.help) };
                     changed |= resp.changed();
                 }
-                if kind == dither_core::dither::fx::FxKind::TextOverlay {
-                    changed |= ui
-                        .add(egui::TextEdit::multiline(&mut text).desired_rows(2).desired_width(200.0 * node_zoom(ui)))
-                        .changed();
+                if kind.uses_text() {
+                    let code = kind != dither_core::dither::fx::FxKind::TextOverlay;
+                    let mut te = egui::TextEdit::multiline(&mut text)
+                        .desired_rows(if code { 6 } else { 2 })
+                        .desired_width(200.0 * node_zoom(ui));
+                    if code {
+                        te = te.code_editor();
+                    }
+                    changed |= ui.add(te).changed();
                 }
                 if changed {
                     responses.push(ene::NodeResponse::User(EditorResponse::SetFx(node_id, v, text)));
@@ -5315,6 +5487,9 @@ impl ene::NodeDataTrait for EditorNodeData {
             | EditorNodeTemplate::Split
             | EditorNodeTemplate::ColorToScalar
             | EditorNodeTemplate::ScalarToColor
+            | EditorNodeTemplate::RerouteImage
+            | EditorNodeTemplate::RerouteMask
+            | EditorNodeTemplate::RerouteModulation
             | EditorNodeTemplate::EdgeDetect => {}
         }
 
@@ -5491,6 +5666,11 @@ impl ene::NodeTemplateTrait for EditorNodeTemplate {
             line_noise_spike: 0.6,
             line_noise_seed: 1,
             bypassed: false,
+            xp: [0.0; 8],
+            ascii_chars: String::new(),
+            apply_to: 0,
+            effect_mask_on: false,
+            show_drivers: false,
             effect_mask_invert: false,
             effect_mask_feather: 0.0,
             effect_mask_amount: 1.0,
@@ -5599,7 +5779,10 @@ impl ene::NodeTemplateTrait for EditorNodeTemplate {
             jitter_hold: 1,
             jitter_seed: 1,
             fx: self.fx_kind().map(|k| k.defaults()).unwrap_or([0.0; 8]),
-            fx_text: "SUBJECT: UNKNOWN\nSCAN 117".to_owned(),
+            fx_text: match self.fx_kind().map(|k| k.default_text()) {
+                Some(t) if !t.is_empty() => t.to_owned(),
+                _ => "SUBJECT: UNKNOWN\nSCAN 117".to_owned(),
+            },
             pal_colors: vec![
                 [0.06, 0.22, 0.06, 1.0],
                 [0.19, 0.38, 0.19, 1.0],
@@ -5986,6 +6169,19 @@ impl ene::NodeTemplateTrait for EditorNodeTemplate {
             | EditorNodeTemplate::KeyMask
             | EditorNodeTemplate::MaskMath
             | EditorNodeTemplate::LumaMask
+            | EditorNodeTemplate::ChromaSubsample
+            | EditorNodeTemplate::DctCrush
+            | EditorNodeTemplate::WaveletCrush
+            | EditorNodeTemplate::StreamDamage
+            | EditorNodeTemplate::BitRot
+            | EditorNodeTemplate::Interlace
+            | EditorNodeTemplate::Aliasing
+            | EditorNodeTemplate::CodecRoundtrip
+            | EditorNodeTemplate::Stipple
+            | EditorNodeTemplate::DepthFromMotion
+            | EditorNodeTemplate::CustomKernel
+            | EditorNodeTemplate::ThresholdMap
+            | EditorNodeTemplate::Shader
             | EditorNodeTemplate::PaletteEditor => {
                 for &port in self.ports().0 {
                     let (dt, vt) = if port == "modulation" || port == "trigger" {
@@ -6428,6 +6624,15 @@ impl ene::NodeTemplateTrait for EditorNodeTemplate {
                 );
                 graph.add_output_param(node_id, "value".to_owned(), EditorDataType::Scalar);
             }
+            EditorNodeTemplate::RerouteImage | EditorNodeTemplate::RerouteMask | EditorNodeTemplate::RerouteModulation => {
+                let (dt, vt) = match self {
+                    EditorNodeTemplate::RerouteMask => (EditorDataType::Mask, EditorValueType::Image),
+                    EditorNodeTemplate::RerouteModulation => (EditorDataType::Modulation, EditorValueType::Modulation),
+                    _ => (EditorDataType::Image, EditorValueType::Image),
+                };
+                graph.add_input_param(node_id, "in".to_owned(), dt, vt, ene::InputParamKind::ConnectionOnly, true);
+                graph.add_output_param(node_id, "out".to_owned(), dt);
+            }
             EditorNodeTemplate::ScalarToColor => {
                 graph.add_input_param(
                     node_id,
@@ -6462,7 +6667,8 @@ impl ene::NodeTemplateTrait for EditorNodeTemplate {
                 );
             }
         }
-        if self.has_effect_mask() {
+        // The effect-mask input only exists once added (right-click menu).
+        if self.has_effect_mask() && graph.nodes.get(node_id).is_some_and(|n| n.user_data.effect_mask_on) {
             graph.add_input_param(
                 node_id,
                 EFFECT_MASK_PORT.to_owned(),
@@ -6699,6 +6905,28 @@ pub struct NodeEditorScreen {
     start_screen: bool,
     /// Settings window.
     settings_open: bool,
+    /// Frames/comments drawn behind nodes (saved with the project).
+    frames: Vec<FrameBox>,
+    /// Right-click menus: (screen position, node) / (position, frame index).
+    node_menu: Option<(egui::Pos2, ene::NodeId)>,
+    frame_menu: Option<(egui::Pos2, usize)>,
+    /// A/B snapshots of the whole graph and which one is showing.
+    ab: [Option<String>; 2],
+    ab_current: usize,
+    /// Render queue (see extras.rs).
+    render_queue: Vec<extras::QueueItem>,
+    queue_running: bool,
+    queue_open: bool,
+    /// Proxy factor of the loaded video (1 = full size).
+    video_proxy: u32,
+    /// Saved presets and groups for the library's Custom section.
+    custom_items: Option<Vec<extras::CustomItem>>,
+    /// Image signatures already written by autosave (skip unchanged ones).
+    autosave_sigs: std::sync::Mutex<HashMap<u64, u64>>,
+    /// Randomise leaves seeds alone.
+    seed_lock: bool,
+    /// Palette Extract "whole clip": frames sampled across the video, tiled.
+    clip_montage_cache: std::sync::Mutex<Option<(String, dgraph::ImageRef)>>,
     /// Redesign shell state (see node_editor/shell.rs).
     app_actions: Vec<AppAction>,
     autosave_available: bool,
@@ -7194,6 +7422,7 @@ fn scales_with_resolution(t: EditorNodeTemplate) -> bool {
     matches!(
         t,
         T::LineContour
+            | T::VoronoiCells
             | T::Bloom
             | T::Blur
             | T::Sharpen
@@ -7222,6 +7451,13 @@ fn scales_with_resolution(t: EditorNodeTemplate) -> bool {
             | T::MaskMerge
             | T::MaskMath
             | T::LumaMask
+            | T::ChromaSubsample
+            | T::StreamDamage
+            | T::Interlace
+            | T::Aliasing
+            | T::Stipple
+            | T::DepthFromMotion
+            | T::ThresholdMap
     )
 }
 
@@ -7230,6 +7466,9 @@ fn scale_pixel_params(d: &EditorNodeData, factor: u32) -> EditorNodeData {
     let f = factor.max(1) as f32;
     let px = |v: u32| if v == 0 { 0 } else { ((v as f32 / f).round() as u32).max(1) };
     let mut c = d.clone();
+    if matches!(d.template, EditorNodeTemplate::VoronoiCells | EditorNodeTemplate::CmykHalftone) && d.xp[0] > 0.0 {
+        c.xp[0] = (d.xp[0] / f).max(0.5);
+    }
     c.line_spacing = px(d.line_spacing).max(2);
     c.line_thickness = px(d.line_thickness);
     c.line_amount = d.line_amount / f;
@@ -7269,6 +7508,20 @@ fn scale_pixel_params(d: &EditorNodeData, factor: u32) -> EditorNodeData {
             K::MaskMath => &[1, 2],
             K::KeyMask => &[],
             K::LumaMask => &[4],
+            K::ChromaSubsample => &[2],
+            K::DctCrush => &[],
+            K::WaveletCrush => &[],
+            K::StreamDamage => &[0, 4],
+            K::BitRot => &[],
+            K::Interlace => &[2],
+            K::Aliasing => &[0],
+            K::CodecRoundtrip => &[],
+            K::Stipple => &[0, 1],
+            K::DepthFromMotion => &[1],
+            K::CustomKernel => &[],
+            K::ThresholdMap => &[1],
+            K::Shader => &[],
+            K::Recombine => &[],
         };
         for &i in idx {
             let v = d.fx[i];
@@ -7513,6 +7766,8 @@ fn category_color(c: NodeCategory, theme: u8) -> egui::Color32 {
         NodeCategory::Modulation => C::from_rgb(140, 100, 220),
         NodeCategory::Combine => C::from_rgb(80, 120, 150),
         NodeCategory::Masks => C::from_rgb(210, 210, 215),
+        NodeCategory::Compression => C::from_rgb(220, 90, 40),
+        NodeCategory::Advanced => C::from_rgb(90, 200, 190),
         NodeCategory::Utility => C::from_rgb(100, 100, 110),
         NodeCategory::Output => C::from_rgb(40, 160, 70),
     };
@@ -7538,6 +7793,40 @@ fn user_templates_dir() -> PathBuf {
 
 /// Width (at 100% zoom) of a node's settings area.
 const NODE_BODY_WIDTH: f32 = 224.0;
+
+/// Extra settings on existing nodes, stored in `EditorNodeData::xp`. Every
+/// one is 0 by default, which keeps the node's original behaviour, so old
+/// projects look exactly as they did.
+fn ext_params(t: EditorNodeTemplate) -> &'static [dither_core::dither::fx::ParamSpec] {
+    use dither_core::dither::fx::ParamSpec as P;
+    const fn x(name: &'static str, min: f32, max: f32, int: bool, help: &'static str) -> P {
+        P { name, min, max, default: 0.0, int, help }
+    }
+    const ED: [P; 1] = [x("tone space", 0.0, 3.0, true, "Where the error is spread: 0 sRGB, 1 linear light, 2 CIE L*, 3 OKLab.")];
+    const PAL: [P; 1] = [x("whole clip", 0.0, 1.0, true, "1 = one palette from frames across the whole video, so colours don't flicker.")];
+    const KUW: [P; 1] = [x("8 sectors", 0.0, 1.0, true, "1 = softer, painterly 8-sector version.")];
+    const CMYK: [P; 3] = [
+        x("misregistration", 0.0, 12.0, false, "Each ink plate is shifted by up to this many px."),
+        x("angle error", 0.0, 10.0, false, "Each screen angle is off by up to this many degrees."),
+        x("seed", 0.0, 999.0, true, ""),
+    ];
+    const ASCII: [P; 1] = [x("colour", 0.0, 1.0, true, "1 = characters take the picture's colour.")];
+    const VOR: [P; 2] = [
+        x("outline", 0.0, 8.0, false, "Lines between cells (px)."),
+        x("detail cells", 0.0, 1.0, false, "Put more, smaller cells where the picture has detail."),
+    ];
+    const MOSH: [P; 1] = [x("fine motion", 0.0, 1.0, true, "1 = much smaller motion blocks, smoothly blended (closer to optical flow; slower).")];
+    match t {
+        EditorNodeTemplate::ErrorDiffusion => &ED,
+        EditorNodeTemplate::PaletteExtract => &PAL,
+        EditorNodeTemplate::Kuwahara => &KUW,
+        EditorNodeTemplate::CmykHalftone => &CMYK,
+        EditorNodeTemplate::AsciiDither => &ASCII,
+        EditorNodeTemplate::VoronoiCells => &VOR,
+        t if t.mosh_variant().is_some() => &MOSH,
+        _ => &[],
+    }
+}
 
 /// Name of the extra input every effect node gets (see `has_effect_mask`).
 const EFFECT_MASK_PORT: &str = "effect mask";
@@ -7606,15 +7895,8 @@ type EGraph = ene::Graph<EditorNodeData, EditorDataType, EditorValueType>;
 fn capture_stateful(graph: &mut EGraph, id_map: &HashMap<ene::NodeId, dgraph::NodeId>, engine: &dgraph::Graph) {
     let mut updates: Vec<(ene::NodeId, dgraph::ImageRef)> = Vec::new();
     for (editor_id, node) in graph.nodes.iter() {
-        if matches!(
-            node.user_data.template,
-            EditorNodeTemplate::Feedback
-                | EditorNodeTemplate::Afterglow
-                | EditorNodeTemplate::ReactionDiffusion
-                | EditorNodeTemplate::CellularAutomata
-                | EditorNodeTemplate::ParticleFlow
-                | EditorNodeTemplate::CoherentDiffusion
-        ) {
+        let t = node.user_data.template;
+        if t == EditorNodeTemplate::Feedback || t.fx_kind().is_some_and(|k| k.needs_prev_output()) {
             if let Some(&our) = id_map.get(&editor_id) {
                 if let Some(dgraph::Value::Image(img)) = engine.cached(our) {
                     updates.push((editor_id, img.clone()));
@@ -7665,7 +7947,7 @@ fn capture_stateful(graph: &mut EGraph, id_map: &HashMap<ene::NodeId, dgraph::No
     for (_, node) in graph.nodes.iter_mut() {
         let d = &mut node.user_data;
         match d.template {
-            EditorNodeTemplate::ImageStats => {
+            t if t == EditorNodeTemplate::ImageStats || t.fx_kind().is_some_and(|k| k.needs_prev_input()) => {
                 let src = d.mosh_capture.lock().ok().and_then(|mut c| c.src.take());
                 if let Some(src) = src {
                     d.mosh_prev = Some(src);
@@ -7715,7 +7997,7 @@ struct EngineCache {
     driver_vals: HashMap<ene::NodeId, Vec<u32>>,
     /// Effect mask: engine node id -> the hidden node running the actual
     /// effect (the visible id becomes the masked merge).
-    mask_map: HashMap<dgraph::NodeId, dgraph::NodeId>,
+    mask_map: HashMap<(dgraph::NodeId, u8), dgraph::NodeId>,
 }
 
 /// Effect mask: when a mask is wired into a node's "effect mask" input,
@@ -7730,42 +8012,64 @@ fn wrap_effect_mask(
     kind: dgraph::NodeKind,
     our_id: dgraph::NodeId,
     engine: &mut dgraph::Graph,
-    mask_map: &mut HashMap<dgraph::NodeId, dgraph::NodeId>,
+    mask_map: &mut HashMap<(dgraph::NodeId, u8), dgraph::NodeId>,
     downscale: u32,
 ) -> dgraph::NodeKind {
+    use dither_core::dither::fx::FxKind;
     let data = &node.user_data;
     if data.bypassed || !data.template.has_effect_mask() {
         return kind;
     }
-    let Some(mask) = resolve_input(graph, node, EFFECT_MASK_PORT, id_map) else {
-        return kind;
+    // Run `kind` in a hidden engine node (one per node and layer) and
+    // return a reference to it.
+    let mut hide = |kind: dgraph::NodeKind, layer: u8| -> dgraph::InputRef {
+        let id = match mask_map.get(&(our_id, layer)) {
+            Some(&i) => {
+                engine.set_kind(i, kind);
+                i
+            }
+            None => {
+                let i = engine.add_node(kind);
+                mask_map.insert((our_id, layer), i);
+                i
+            }
+        };
+        dgraph::InputRef::new(id)
     };
-    let inner = match mask_map.get(&our_id) {
-        Some(&i) => {
-            engine.set_kind(i, kind);
-            i
-        }
-        None => {
-            let i = engine.add_node(kind);
-            mask_map.insert(our_id, i);
-            i
+    let original = resolve_input(graph, node, data.template.primary_input_port(), id_map);
+    let fx = |kind: FxKind, input: dgraph::InputRef, guide: Option<dgraph::InputRef>, mask: Option<dgraph::InputRef>, params: [f32; 8]| {
+        dgraph::NodeKind::Fx {
+            input: Some(input),
+            guide,
+            extra: [mask, None],
+            kind,
+            params,
+            text: String::new(),
+            time: 0.0,
+            prev: None,
+            prev_src: None,
+            capture: None,
         }
     };
-    let mut p = [0.0f32; 8];
-    p[0] = data.effect_mask_feather / downscale.max(1) as f32;
-    p[2] = if data.effect_mask_invert { 1.0 } else { 0.0 };
-    p[6] = 1.0;
-    p[7] = data.effect_mask_amount;
-    dgraph::NodeKind::Fx {
-        input: Some(dgraph::InputRef::new(inner)),
-        guide: resolve_input(graph, node, data.template.primary_input_port(), id_map),
-        extra: [Some(mask), None],
-        kind: dither_core::dither::fx::FxKind::MaskMerge,
-        params: p,
-        text: String::new(),
-        time: 0.0,
-        prev: None,
+    let mut kind = kind;
+    // "Apply to": keep only one colour component of the result.
+    if data.apply_to > 0 {
+        let inner = hide(kind, 0);
+        let mut p = [0.0f32; 8];
+        p[0] = data.apply_to as f32;
+        kind = fx(FxKind::Recombine, inner, original, None, p);
     }
+    // Effect mask: the result only where the mask is white.
+    if let Some(mask) = resolve_input(graph, node, EFFECT_MASK_PORT, id_map) {
+        let inner = hide(kind, 1);
+        let mut p = [0.0f32; 8];
+        p[0] = data.effect_mask_feather / downscale.max(1) as f32;
+        p[2] = if data.effect_mask_invert { 1.0 } else { 0.0 };
+        p[6] = 1.0;
+        p[7] = data.effect_mask_amount;
+        kind = fx(FxKind::MaskMerge, inner, original, Some(mask), p);
+    }
+    kind
 }
 
 /// What a render job is producing.
@@ -8028,6 +8332,19 @@ impl NodeEditorScreen {
                 .unwrap_or_default(),
             start_screen: settings_json().get("start_screen").and_then(|v| v.as_bool()).unwrap_or(true),
             settings_open: false,
+            frames: Vec::new(),
+            node_menu: None,
+            frame_menu: None,
+            ab: [None, None],
+            ab_current: 0,
+            render_queue: Vec::new(),
+            queue_running: false,
+            queue_open: false,
+            video_proxy: 1,
+            custom_items: None,
+            autosave_sigs: std::sync::Mutex::new(HashMap::new()),
+            seed_lock: settings_json().get("seed_lock").and_then(|v| v.as_bool()).unwrap_or(false),
+            clip_montage_cache: std::sync::Mutex::new(None),
             app_actions: Vec::new(),
             autosave_available: false,
             palette_open: false,
@@ -8144,7 +8461,7 @@ impl NodeEditorScreen {
         if let Some((mut old, _)) = self.video_load.take() {
             old.cancel();
         }
-        match crate::video::start_load(&path) {
+        match crate::video::start_load(&path, self.video_proxy.max(1)) {
             Ok(job) => {
                 self.status = format!("Loading {}...", path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default());
                 self.video_error = None;
@@ -8509,6 +8826,9 @@ impl NodeEditorScreen {
     /// on that node (shouldn't happen for the fixed chains `load_preset`
     /// builds, but isn't worth a panic if it ever does).
     fn connect(&mut self, from_node: ene::NodeId, from_port: &str, to_node: ene::NodeId, to_port: &str) {
+        if to_port == EFFECT_MASK_PORT {
+            self.set_effect_mask(to_node, true);
+        }
         let output_id = self.state.graph.nodes[from_node].get_output(from_port).ok();
         let input_id = self.state.graph.nodes[to_node].get_input(to_port).ok();
         if let (Some(output_id), Some(input_id)) = (output_id, input_id) {
@@ -8682,6 +9002,10 @@ impl NodeEditorScreen {
             line_noise_spike: data.line_noise_spike,
             line_noise_seed: data.line_noise_seed,
             bypassed: data.bypassed,
+            xp: data.xp,
+            ascii_chars: data.ascii_chars.clone(),
+            apply_to: data.apply_to,
+            effect_mask_on: data.effect_mask_on,
             effect_mask_invert: data.effect_mask_invert,
             effect_mask_feather: data.effect_mask_feather,
             effect_mask_amount: data.effect_mask_amount,
@@ -8872,6 +9196,7 @@ impl NodeEditorScreen {
             connections,
             linear_dither: self.linear_dither,
             soundtrack_path: self.soundtrack.as_ref().map(|(p, _)| p.clone()),
+            frames: self.frames.clone(),
         }
     }
 
@@ -8923,7 +9248,13 @@ impl NodeEditorScreen {
         };
         let input = self.video_input_path.clone().ok_or_else(|| "No source video path.".to_owned())?;
         let first = frames.first().ok_or_else(|| "The video has no frames.".to_owned())?;
-        let (w, h) = image::image_dimensions(first).map_err(|e| format!("reading frame size: {e}"))?;
+        // Proxy frames are smaller than the original; the render decodes
+        // the original, so it needs the original's size.
+        let (w, h) = if self.video_proxy > 1 {
+            crate::video::probe_size(&input).ok_or_else(|| "Couldn't read the original video's size.".to_owned())?
+        } else {
+            image::image_dimensions(first).map_err(|e| format!("reading frame size: {e}"))?
+        };
         let decoder = crate::video::FrameDecoder::start(&input, w, h)?;
         let out_fps = if self.export_fps > 0.0 { format!("{}", self.export_fps) } else { fps.clone() };
         // An Audio Reactive "Soundtrack" replaces the video's own audio.
@@ -8997,6 +9328,14 @@ impl NodeEditorScreen {
             reset_stateful(&mut sub.graph);
         }
         self.group_state_gen = self.group_state_gen.wrapping_add(1);
+    }
+
+    /// Where the playhead is, 0..1 (video frame or animation time).
+    fn timeline_position(&self) -> f32 {
+        match &self.video_session {
+            Some(v) if v.frames.len() > 1 => self.video_frame as f32 / (v.frames.len() - 1) as f32,
+            _ => self.current_time.clamp(0.0, 1.0),
+        }
     }
 
     /// The current timeline frame number (render frame while rendering,
@@ -9507,13 +9846,16 @@ impl NodeEditorScreen {
             n.x -= min_x;
             n.y -= min_y;
         }
+        let _ = std::fs::create_dir_all(extras::groups_dir());
         let Some(path) = rfd::FileDialog::new()
+            .set_directory(extras::groups_dir())
             .set_file_name("my_group.dithergroup")
             .add_filter(format!("{} Node Group", crate::brand::APP_NAME), &["dithergroup"])
             .save_file()
         else {
             return;
         };
+        self.custom_items = None;
         match serde_json::to_string_pretty(&group).map_err(|e| e.to_string()).and_then(|j| std::fs::write(&path, j).map_err(|e| e.to_string())) {
             Ok(()) => self.status = format!("Saved {}-node group to {}", group.nodes.len(), path.display()),
             Err(e) => self.status = format!("Save group failed: {e}"),
@@ -9526,6 +9868,11 @@ impl NodeEditorScreen {
         let Some(path) = rfd::FileDialog::new().add_filter(format!("{} Node Group", crate::brand::APP_NAME), &["dithergroup"]).pick_file() else {
             return;
         };
+        self.insert_group_path(ctx, &path);
+    }
+
+    /// Insert a saved `.dithergroup` near the top-left of the view.
+    pub fn insert_group_path(&mut self, ctx: &egui::Context, path: &std::path::Path) {
         let group: ProjectFile = match std::fs::read_to_string(&path)
             .map_err(|e| e.to_string())
             .and_then(|t| serde_json::from_str(&t).map_err(|e| e.to_string()))
@@ -9916,6 +10263,7 @@ impl NodeEditorScreen {
             connections: sub_conns,
             linear_dither: false,
             soundtrack_path: None,
+            frames: Vec::new(),
         };
 
         // The outside.
@@ -9976,6 +10324,7 @@ impl NodeEditorScreen {
             connections: conns,
             linear_dither: self.linear_dither,
             soundtrack_path: self.soundtrack.as_ref().map(|(p, _)| p.clone()),
+            frames: Vec::new(),
         };
         self.apply_project(ctx, &project, true, false);
         self.history_dirty = true;
@@ -10082,6 +10431,7 @@ impl NodeEditorScreen {
             connections: conns,
             linear_dither: self.linear_dither,
             soundtrack_path: self.soundtrack.as_ref().map(|(p, _)| p.clone()),
+            frames: Vec::new(),
         };
         self.apply_project(ctx, &project, true, false);
         for (_, n) in self.state.graph.nodes.iter_mut() {
@@ -10229,6 +10579,51 @@ impl NodeEditorScreen {
     }
 
     /// Decode a frame file through a small cache (48 frames).
+    /// Up to 12 frames from across the loaded video, shrunk and tiled into
+    /// one picture (for Palette Extract's "whole clip" mode).
+    fn clip_montage(&self) -> Option<dgraph::ImageRef> {
+        let session = self.video_session.as_ref()?;
+        let n = session.frames.len();
+        if n == 0 {
+            return None;
+        }
+        let key = format!("{}|{n}", session.frames[0].display());
+        if let Some((k, img)) = self.clip_montage_cache.lock().ok()?.as_ref() {
+            if *k == key {
+                return Some(img.clone());
+            }
+        }
+        let picks: Vec<usize> = (0..12.min(n)).map(|i| i * n / 12.min(n)).collect();
+        let tiles: Vec<Buffer> = picks
+            .iter()
+            .filter_map(|&i| self.load_cached_frame(&session.frames[i]))
+            .map(|b| {
+                let f = (b.width / 96).max(1);
+                dither_core::resize::downscale_box(&b, f)
+            })
+            .collect();
+        let first = tiles.first()?;
+        let (tw, th) = (first.width, first.height);
+        let cols = 4u32;
+        let rows = (tiles.len() as u32).div_ceil(cols);
+        let mut out = Buffer::new(tw * cols, th * rows);
+        for (i, t) in tiles.iter().enumerate() {
+            let (ox, oy) = ((i as u32 % cols) * tw, (i as u32 / cols) * th);
+            for y in 0..th.min(t.height) {
+                for x in 0..tw.min(t.width) {
+                    let s = ((y * t.width + x) * 4) as usize;
+                    let d = (((oy + y) * out.width + ox + x) * 4) as usize;
+                    out.pixels[d..d + 4].copy_from_slice(&t.pixels[s..s + 4]);
+                }
+            }
+        }
+        let img = std::sync::Arc::new(out);
+        if let Ok(mut c) = self.clip_montage_cache.lock() {
+            *c = Some((key, img.clone()));
+        }
+        Some(img)
+    }
+
     fn load_cached_frame(&self, path: &std::path::Path) -> Option<std::sync::Arc<Buffer>> {
         let mut guard = self.frame_cache.lock().ok()?;
         let (map, order) = &mut *guard;
@@ -11118,6 +11513,7 @@ impl NodeEditorScreen {
         let (vin, vin_b) = (self.video_input_path.clone(), self.video_input_path_b.clone());
         let (export_fps, anim_frames, anim_fps) = (self.export_fps, self.anim_frames, self.anim_fps);
         let (gpu_on, downscale) = (self.gpu_enabled, self.render_downscale);
+        let proxy = self.video_proxy;
         let (frame_a, frame_b) = (self.video_current_frame.clone(), self.video_current_frame_b.clone());
         let progress = Arc::new(AtomicUsize::new(0));
         let total = Arc::new(AtomicUsize::new(0));
@@ -11135,6 +11531,7 @@ impl NodeEditorScreen {
                 sc.gpu = crate::gpu::GpuContext::new();
             }
             sc.render_downscale = downscale;
+            sc.video_proxy = proxy;
             sc.group_images = images.clone();
             sc.video_session = session;
             sc.video_session_b = session_b;
@@ -11338,6 +11735,10 @@ impl NodeEditorScreen {
             }
             let cur = get_driver_field(&d, f);
             let spec = template.fx_kind().and_then(|k| fx_index(f).and_then(|i| k.params().get(i)));
+            // "Lock seeds" (View menu) keeps every seed when randomising.
+            if self.seed_lock && (f.contains("seed") || spec.is_some_and(|s| s.name == "seed")) {
+                continue;
+            }
             let r = self.rand01();
             let v = match spec {
                 Some(sp) => {
@@ -11825,6 +12226,7 @@ impl NodeEditorScreen {
     /// project's source image is reloaded from disk. `full_res` evaluates
     /// at export quality (file loads) instead of the preview downscale.
     fn apply_project(&mut self, ctx: &egui::Context, project: &ProjectFile, carry: bool, full_res: bool) -> Option<PathBuf> {
+        self.frames = project.frames.clone();
         self.soundtrack = project
             .soundtrack_path
             .as_ref()
@@ -12055,6 +12457,10 @@ impl NodeEditorScreen {
                 node.user_data.line_noise_spike = pnode.line_noise_spike;
                 node.user_data.line_noise_seed = pnode.line_noise_seed;
                 node.user_data.bypassed = pnode.bypassed;
+                node.user_data.xp = pnode.xp;
+                node.user_data.ascii_chars = pnode.ascii_chars.clone();
+                node.user_data.apply_to = pnode.apply_to;
+                node.user_data.effect_mask_on = pnode.effect_mask_on;
                 node.user_data.effect_mask_invert = pnode.effect_mask_invert;
                 node.user_data.effect_mask_feather = pnode.effect_mask_feather;
                 node.user_data.effect_mask_amount = pnode.effect_mask_amount;
@@ -12229,6 +12635,11 @@ impl NodeEditorScreen {
                 }
             }
             id_by_local.insert(pnode.id, node_id);
+        }
+        for &node_id in id_by_local.values() {
+            if self.state.graph.nodes.get(node_id).is_some_and(|n| n.user_data.effect_mask_on) {
+                self.set_effect_mask(node_id, true);
+            }
         }
 
         for conn in &project.connections {
@@ -13016,14 +13427,12 @@ impl NodeEditorScreen {
             // clicked. This is our own menu (reliable), not the built-in
             // node-graph finder.
             if ctx.input(|i| i.pointer.secondary_clicked()) {
-                if let Some(p) = ctx.input(|i| i.pointer.interact_pos()) {
-                    if editor_rect.contains(p) {
-                        let graph_pos = p - self.state.pan_zoom.pan - editor_rect.min.to_vec2();
-                        self.add_menu = Some((p, graph_pos));
-                        self.add_menu_search.clear();
-                    }
-                }
+                self.canvas_right_click(ctx, editor_rect);
             }
+            self.node_context_menu(ctx);
+            self.frame_context_menu(ctx);
+            self.queue_window(ctx);
+            self.pump_queue(ctx);
             if let Some((screen_pos, graph_pos)) = self.add_menu {
                 let mut chosen: Option<EditorNodeTemplate> = None;
                 let mut keep_open = true;
@@ -13657,6 +14066,13 @@ impl NodeEditorScreen {
                             node.user_data.effect_mask_invert = *inv;
                             node.user_data.effect_mask_feather = *feather;
                             node.user_data.effect_mask_amount = *amount;
+                        }
+                        should_reevaluate = true;
+                    }
+                    ene::NodeResponse::User(EditorResponse::SetXp(node_id, xp, chars)) => {
+                        if let Some(node) = self.state.graph.nodes.get_mut(*node_id) {
+                            node.user_data.xp = *xp;
+                            node.user_data.ascii_chars = chars.clone();
                         }
                         should_reevaluate = true;
                     }
@@ -14448,7 +14864,7 @@ impl NodeEditorScreen {
             hash_buffer_sig(data.mosh_pair.as_ref().map(|p| &p.0), &mut h);
             self.timeline_frame().hash(&mut h);
         }
-        if data.template == EditorNodeTemplate::ImageStats {
+        if data.template == EditorNodeTemplate::ImageStats || data.template.fx_kind().is_some_and(|k| k.needs_prev_input()) {
             hash_buffer_sig(data.mosh_prev.as_ref(), &mut h);
         }
         if matches!(data.template, EditorNodeTemplate::AudioReactive | EditorNodeTemplate::BeatPulse) {
@@ -14564,8 +14980,13 @@ impl NodeEditorScreen {
         // radius...) matches full resolution instead of jumping when the
         // preview resolution changes.
         let scaled_copy;
-        let data = if downscale > 1 && scales_with_resolution(data.template) {
-            scaled_copy = scale_pixel_params(data, downscale);
+        // Proxy video: the working frames are already 1/proxy size, so
+        // pixel settings shrink by that too (not while rendering, which
+        // uses the original frames).
+        let proxy = if self.render_job.is_none() && self.video_session.is_some() { self.video_proxy.max(1) } else { 1 };
+        let pscale = downscale.max(1) * proxy;
+        let data = if pscale > 1 && scales_with_resolution(data.template) {
+            scaled_copy = scale_pixel_params(data, pscale);
             &scaled_copy
         } else {
             data
@@ -14600,16 +15021,35 @@ impl NodeEditorScreen {
             | EditorNodeTemplate::CoherentDiffusion
             | EditorNodeTemplate::KeyMask
             | EditorNodeTemplate::LumaMask
-            | EditorNodeTemplate::ScopeLines => dgraph::NodeKind::Fx {
-                    input: resolve_input(graph, node, "image", id_map),
-                    guide: resolve_input(graph, node, "guide", id_map),
-                    extra: [None, None],
-                    kind: data.template.fx_kind().unwrap_or(dither_core::dither::fx::FxKind::LineTaper),
-                    params: data.fx,
-                    text: data.fx_text.clone(),
-                    time: self.timeline_seconds(Some(self.anim_frames as f32 / self.anim_fps.max(1.0))),
-                    prev: data.feedback_prev.clone(),
-                },
+            | EditorNodeTemplate::ChromaSubsample
+            | EditorNodeTemplate::DctCrush
+            | EditorNodeTemplate::WaveletCrush
+            | EditorNodeTemplate::StreamDamage
+            | EditorNodeTemplate::BitRot
+            | EditorNodeTemplate::Interlace
+            | EditorNodeTemplate::Aliasing
+            | EditorNodeTemplate::CodecRoundtrip
+            | EditorNodeTemplate::Stipple
+            | EditorNodeTemplate::DepthFromMotion
+            | EditorNodeTemplate::CustomKernel
+            | EditorNodeTemplate::ThresholdMap
+            | EditorNodeTemplate::Shader
+            | EditorNodeTemplate::ScopeLines => {
+                    let kind = data.template.fx_kind().unwrap_or(dither_core::dither::fx::FxKind::LineTaper);
+                    let needs_src = kind.needs_prev_input();
+                    dgraph::NodeKind::Fx {
+                        input: resolve_input(graph, node, "image", id_map),
+                        guide: resolve_input(graph, node, "guide", id_map),
+                        extra: [None, None],
+                        kind,
+                        params: data.fx,
+                        text: data.fx_text.clone(),
+                        time: self.timeline_seconds(Some(self.anim_frames as f32 / self.anim_fps.max(1.0))),
+                        prev: data.feedback_prev.clone(),
+                        prev_src: if needs_src { data.mosh_prev.clone().map(std::sync::Arc::new) } else { None },
+                        capture: if needs_src { Some(data.mosh_capture.clone()) } else { None },
+                    }
+                }
                 EditorNodeTemplate::MaskMerge => dgraph::NodeKind::Fx {
                     input: resolve_input(graph, node, "inside", id_map),
                     guide: resolve_input(graph, node, "outside", id_map),
@@ -14619,6 +15059,8 @@ impl NodeEditorScreen {
                     text: String::new(),
                     time: 0.0,
                     prev: None,
+                    prev_src: None,
+                    capture: None,
                 },
                 EditorNodeTemplate::MaskMath => dgraph::NodeKind::Fx {
                     input: resolve_input(graph, node, "a", id_map),
@@ -14629,6 +15071,8 @@ impl NodeEditorScreen {
                     text: String::new(),
                     time: 0.0,
                     prev: None,
+                    prev_src: None,
+                    capture: None,
                 },
                 EditorNodeTemplate::PaletteEditor => dgraph::NodeKind::PaletteEdit {
                     input: resolve_input(graph, node, "image", id_map),
@@ -14750,6 +15194,7 @@ impl NodeEditorScreen {
                 EditorNodeTemplate::CmykHalftone => dgraph::NodeKind::CmykHalftone {
                     input: resolve_input(graph, node, "image", id_map),
                     cell: data.cmyk_cell,
+                    misreg: [data.xp[0], data.xp[1], data.xp[2]],
                 },
                 EditorNodeTemplate::RiemersmaDither => dgraph::NodeKind::RiemersmaDither {
                     input: resolve_input(graph, node, "image", id_map),
@@ -14764,6 +15209,8 @@ impl NodeEditorScreen {
                     input: resolve_input(graph, node, "image", id_map),
                     cell: data.ascii_cell,
                     invert: data.ascii_invert,
+                    chars: data.ascii_chars.clone(),
+                    colour: data.xp[0] > 0.5,
                 },
                 EditorNodeTemplate::GradientMap => dgraph::NodeKind::GradientMap {
                     input: resolve_input(graph, node, "image", id_map),
@@ -14812,6 +15259,7 @@ impl NodeEditorScreen {
                     input: resolve_input(graph, node, "image", id_map),
                     kernel: data.kernel_choice.kernel(),
                     serpentine: data.error_serpentine,
+                    space: data.xp[0].round() as u8,
                 },
                 EditorNodeTemplate::RandomThreshold => dgraph::NodeKind::RandomThreshold {
                     input: resolve_input(graph, node, "image", id_map),
@@ -15072,6 +15520,7 @@ impl NodeEditorScreen {
                 EditorNodeTemplate::PaletteExtract => dgraph::NodeKind::PaletteExtract {
                     input: resolve_input(graph, node, "image", id_map),
                     colors: data.palette_size,
+                    clip: if data.xp[0] > 0.5 { self.clip_montage() } else { None },
                 },
                 EditorNodeTemplate::PaletteFromRegion => dgraph::NodeKind::PaletteFromRegion {
                     input: resolve_input(graph, node, "image", id_map),
@@ -15120,6 +15569,7 @@ impl NodeEditorScreen {
                     input: resolve_input(graph, node, "image", id_map),
                     radius: data.blur_radius,
                     mod_radius: resolve_input(graph, node, "mod_radius", id_map),
+                    sectors8: data.xp[0] > 0.5,
                 },
                 EditorNodeTemplate::PinchBulge => dgraph::NodeKind::PinchBulge {
                     input: resolve_input(graph, node, "image", id_map),
@@ -15171,6 +15621,8 @@ impl NodeEditorScreen {
                     cell_count: data.pattern_cells_w,
                     seed: data.block_seed,
                     mod_cells: resolve_input(graph, node, "mod_cells", id_map),
+                    outline: data.xp[0],
+                    adaptive: data.xp[1],
                 },
                 EditorNodeTemplate::Crop => dgraph::NodeKind::Crop {
                     input: resolve_input(graph, node, "image", id_map),
@@ -15242,6 +15694,7 @@ impl NodeEditorScreen {
                     held: data.mosh_held.clone(),
                     bloom_pair: data.mosh_pair.clone(),
                     capture: data.mosh_capture.clone(),
+                    dense: data.xp[0] > 0.5,
                 },
                 // Group: placeholder; `reevaluate_scaled` points it at the
                 // sub-graph's Group Output node.
@@ -15378,6 +15831,7 @@ impl NodeEditorScreen {
                 EditorNodeTemplate::ColorToScalar => dgraph::NodeKind::ColorToScalar {
                     input: resolve_input(graph, node, "color", id_map),
                 },
+                EditorNodeTemplate::RerouteImage | EditorNodeTemplate::RerouteMask | EditorNodeTemplate::RerouteModulation => dgraph::NodeKind::Bypass { input: resolve_input(graph, node, "in", id_map) },
                 EditorNodeTemplate::ScalarToColor => dgraph::NodeKind::ScalarToColor {
                     input: resolve_input(graph, node, "value", id_map),
                 },
@@ -15668,6 +16122,16 @@ impl NodeEditorScreen {
                     values.push((k, interp_keys(&drv.keys, self.current_time, drv.ease)));
                     continue;
                 }
+                if !drv.expr.trim().is_empty() {
+                    let Ok(e) = dither_core::dither::expr::CompiledExpr::compile(&drv.expr) else { continue };
+                    let t = self.timeline_position();
+                    let secs = self.timeline_seconds(Some(self.anim_frames as f32 / self.anim_fps.max(1.0)));
+                    let frame = self.timeline_frame() as f32;
+                    let v = e.eval_rgb(&[0.0, secs, frame, 0.0, 0.0, 0.0, t], 0.0);
+                    let v = v.clamp(0.0, 1.0).powf(drv.curve.max(0.01));
+                    values.push((k, drv.min + (drv.max - drv.min) * v));
+                    continue;
+                }
                 let Some(src) = uid_to_editor.get(&drv.source_uid) else { continue };
                 if *src == editor_id {
                     continue;
@@ -15678,7 +16142,7 @@ impl NodeEditorScreen {
                     Ok(dgraph::Value::Scalar(x)) => x,
                     _ => continue,
                 };
-                values.push((k, drv.min + (drv.max - drv.min) * v.clamp(0.0, 1.0)));
+                values.push((k, drv.min + (drv.max - drv.min) * v.clamp(0.0, 1.0).powf(drv.curve.max(0.01))));
             }
             let sig: Vec<u32> = values.iter().map(|(_, v)| v.to_bits()).collect();
             if driver_vals.get(&editor_id) == Some(&sig) {

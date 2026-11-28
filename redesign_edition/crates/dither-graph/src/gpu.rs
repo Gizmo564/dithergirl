@@ -71,4 +71,10 @@ pub trait GpuAccelerator {
     fn box_blur(&self, _buf: &Buffer, _radius: u32) -> Option<Buffer> {
         None
     }
+
+    /// The Shader node: run the user's WGSL `effect()` on every pixel.
+    /// `None` = no GPU; `Some(Err)` = the code didn't compile.
+    fn custom_shader(&self, _buf: &Buffer, _code: &str, _params: &[f32; 8], _time: f32) -> Option<Result<Buffer, String>> {
+        None
+    }
 }

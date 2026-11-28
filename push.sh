@@ -15,6 +15,6 @@ git pull --rebase --autostash origin main
 git add -A
 git commit -m "v$NEW: $MSG"
 git push origin main
-git tag "v$NEW"
+git tag -m "v$NEW: $MSG" "v$NEW"
 git push origin "v$NEW"
 echo "Pushed v$NEW"

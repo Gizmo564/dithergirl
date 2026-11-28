@@ -32,6 +32,21 @@ pub enum FxKind {
     KeyMask,
     MaskMath,
     LumaMask,
+    ChromaSubsample,
+    DctCrush,
+    WaveletCrush,
+    StreamDamage,
+    BitRot,
+    Interlace,
+    Aliasing,
+    CodecRoundtrip,
+    Stipple,
+    DepthFromMotion,
+    CustomKernel,
+    ThresholdMap,
+    Shader,
+    /// Internal: the "Apply to" option (keeps one colour component).
+    Recombine,
 }
 
 /// One numeric setting of an Fx kind.
@@ -120,10 +135,11 @@ const PFLOW: [ParamSpec; 7] = [
     ps("use source colour", 0.0, 1.0, 1.0, true, ""),
     ps("seed", 0.0, 999.0, 1.0, true, ""),
 ];
-const COHERENT: [ParamSpec; 3] = [
+const COHERENT: [ParamSpec; 4] = [
     ps("memory", -1.0, 1.0, 0.5, false, "Positive = dots stick between frames (calm). Negative = dots crawl and boil."),
     ps("levels", 2.0, 8.0, 2.0, true, "Tones (2 = black & white)."),
     ps("contrast", 0.2, 3.0, 1.0, false, ""),
+    ps("tone space", 0.0, 3.0, 0.0, true, "Space the error is spread in: 0 sRGB, 1 linear light, 2 CIE L*, 3 OKLab."),
 ];
 const SCOPE: [ParamSpec; 7] = [
     ps("rows", 2.0, 200.0, 40.0, true, "Number of traces."),
@@ -233,6 +249,101 @@ const KEY: [ParamSpec; 7] = [
     ps("hue width", 1.0, 180.0, 30.0, false, "How far from that hue still counts (degrees)."),
     ps("invert", 0.0, 1.0, 0.0, true, "1 = everything except the key."),
 ];
+const CHROMA: [ParamSpec; 4] = [
+    ps("subsampling", 0.0, 3.0, 1.0, true, "0 = 4:2:2, 1 = 4:2:0, 2 = 4:1:1, 3 = 4:1:0 (heaviest)."),
+    ps("smooth", 0.0, 1.0, 0.0, true, "0 = blocky colour, 1 = smoothed colour."),
+    ps("colour shift", -16.0, 16.0, 0.0, false, "Misalign the colour against the picture (px)."),
+    ps("strength", 0.0, 1.0, 1.0, false, ""),
+];
+const DCT: [ParamSpec; 4] = [
+    ps("quality", 1.0, 100.0, 15.0, false, "JPEG-style quality (lower = blockier)."),
+    ps("colour quality", 0.0, 100.0, 0.0, false, "Separate quality for colour (0 = same as quality)."),
+    ps("drop detail", 0.0, 1.0, 0.0, false, "Throw away the finest detail in every 8x8 block."),
+    ps("4:2:0 colour", 0.0, 1.0, 1.0, true, "1 = halve colour resolution first, like real JPEGs."),
+];
+const WAVELET: [ParamSpec; 3] = [
+    ps("levels", 1.0, 6.0, 4.0, true, "How many scales get crushed (more = bigger smears)."),
+    ps("strength", 0.0, 1.0, 0.4, false, ""),
+    ps("colour loss", 0.0, 1.0, 0.5, false, "Crush colour harder than brightness."),
+];
+const STREAM: [ParamSpec; 6] = [
+    ps("block", 4.0, 64.0, 16.0, true, "Macroblock size (px)."),
+    ps("damage", 0.0, 1.0, 0.35, false, "How many blocks break by the end of each interval."),
+    ps("keyframe every", 0.1, 10.0, 2.0, false, "Seconds between clean frames."),
+    ps("grey blocks", 0.0, 1.0, 0.2, false, "Share of broken blocks that turn grey instead of freezing."),
+    ps("smear", 0.0, 64.0, 6.0, false, "How far frozen blocks slide (px)."),
+    ps("seed", 0.0, 999.0, 1.0, true, ""),
+];
+const BIT_ROT: [ParamSpec; 4] = [
+    ps("jpeg quality", 5.0, 95.0, 60.0, true, ""),
+    ps("bit flips", 0.0, 200.0, 12.0, true, "Random bits flipped in the compressed bytes."),
+    ps("seed", 0.0, 999.0, 1.0, true, ""),
+    ps("every frame", 0.0, 1.0, 0.0, true, "1 = new damage on every frame."),
+];
+const INTERLACE: [ParamSpec; 4] = [
+    ps("mode", 0.0, 3.0, 0.0, true, "0 combing (fields from different frames), 1 dropped field, 2 swapped fields, 3 field shift."),
+    ps("field", 0.0, 1.0, 1.0, true, "Which lines are affected (odd / even)."),
+    ps("shift", -32.0, 32.0, 4.0, false, "Sideways offset of the affected field (px)."),
+    ps("strength", 0.0, 1.0, 1.0, false, ""),
+];
+const ALIAS: [ParamSpec; 4] = [
+    ps("factor", 1.0, 32.0, 4.0, false, "Sampling grid size (px)."),
+    ps("angle", -45.0, 45.0, 3.0, false, "Rotate the grid; small angles make big moire bands."),
+    ps("phase x", 0.0, 1.0, 0.0, false, ""),
+    ps("phase y", 0.0, 1.0, 0.0, false, ""),
+];
+const CODEC: [ParamSpec; 4] = [
+    ps("codec", 0.0, 5.0, 0.0, true, "0 H.264, 1 HEVC, 2 MPEG-2, 3 MPEG-4 Part 2, 4 MJPEG, 5 VP8."),
+    ps("damage", 0.0, 1.0, 0.7, false, "How hard to compress (1 = worst quality the codec allows)."),
+    ps("downscale", 1.0, 4.0, 1.0, true, "Encode at 1/N size (bigger blocks)."),
+    ps("4:2:0 colour", 0.0, 1.0, 1.0, true, ""),
+];
+const STIPPLE: [ParamSpec; 6] = [
+    ps("spacing", 1.5, 24.0, 4.0, false, "Average distance between dots (px)."),
+    ps("dot size", 0.3, 8.0, 1.0, false, "Dot radius (px)."),
+    ps("contrast", 0.2, 4.0, 1.4, false, ""),
+    ps("seed", 0.0, 999.0, 1.0, true, ""),
+    ps("invert", 0.0, 1.0, 0.0, true, "1 = light dots on black."),
+    ps("colour", 0.0, 1.0, 0.0, true, "1 = dots take the picture's colour."),
+];
+const DEPTH_MOTION: [ParamSpec; 4] = [
+    ps("memory", 0.0, 0.99, 0.85, false, "How long movement keeps an area 'near'."),
+    ps("blur", 0.0, 40.0, 6.0, false, "Smooth the result (px)."),
+    ps("gain", 0.5, 30.0, 8.0, false, ""),
+    ps("invert", 0.0, 1.0, 0.0, true, "1 = still areas are white instead."),
+];
+const KERNEL: [ParamSpec; 5] = [
+    ps("mode", 0.0, 1.0, 0.0, true, "0 = error diffusion (weights after *), 1 = convolution (blur/sharpen grid)."),
+    ps("levels", 2.0, 16.0, 2.0, true, "Error diffusion: tones per channel."),
+    ps("serpentine", 0.0, 1.0, 1.0, true, "Error diffusion: alternate direction each row."),
+    ps("colour", 0.0, 1.0, 0.0, true, "Error diffusion: dither each colour channel."),
+    ps("strength", 0.0, 2.0, 1.0, false, "Error amount / convolution mix."),
+];
+const THRESHOLD_MAP: [ParamSpec; 3] = [
+    ps("levels", 2.0, 16.0, 2.0, true, ""),
+    ps("scale", 1.0, 16.0, 1.0, true, "Pixels per tile cell."),
+    ps("colour", 0.0, 1.0, 0.0, true, ""),
+];
+const SHADER: [ParamSpec; 8] = [
+    ps("p0", 0.0, 1.0, 0.5, false, "Read in your code as P(0u)."),
+    ps("p1", 0.0, 1.0, 0.5, false, "P(1u)"),
+    ps("p2", 0.0, 1.0, 0.5, false, "P(2u)"),
+    ps("p3", 0.0, 1.0, 0.5, false, "P(3u)"),
+    ps("p4", 0.0, 1.0, 0.0, false, "P(4u)"),
+    ps("p5", 0.0, 1.0, 0.0, false, "P(5u)"),
+    ps("p6", 0.0, 1.0, 0.0, false, "P(6u)"),
+    ps("p7", 0.0, 1.0, 0.0, false, "P(7u)"),
+];
+const RECOMBINE: [ParamSpec; 1] = [ps("apply to", 0.0, 4.0, 0.0, true, "")];
+
+/// Starting code for the Shader node.
+pub const DEFAULT_SHADER: &str = "// c = this pixel (0..1), x y = position.\n\
+// pixel(x, y), W(), H(), T() (seconds) and P(0u)..P(7u) are available.\n\
+fn effect(c: vec4<f32>, x: i32, y: i32) -> vec4<f32> {\n\
+    let wave = sin(f32(y) * (0.02 + P(0u) * 0.2) + T() * 4.0) * 0.5 + 0.5;\n\
+    return vec4<f32>(c.rgb * mix(1.0, wave, P(1u)), c.a);\n\
+}\n";
+
 const LUMA_MASK: [ParamSpec; 6] = [
     ps("channel", 0.0, 4.0, 0.0, true, "0 brightness, 1 red, 2 green, 3 blue, 4 alpha."),
     ps("black point", 0.0, 1.0, 0.0, false, "Darker than this = no effect."),
@@ -273,6 +384,20 @@ impl FxKind {
             FxKind::KeyMask => &KEY,
             FxKind::MaskMath => &MASK_MATH,
             FxKind::LumaMask => &LUMA_MASK,
+            FxKind::ChromaSubsample => &CHROMA,
+            FxKind::DctCrush => &DCT,
+            FxKind::WaveletCrush => &WAVELET,
+            FxKind::StreamDamage => &STREAM,
+            FxKind::BitRot => &BIT_ROT,
+            FxKind::Interlace => &INTERLACE,
+            FxKind::Aliasing => &ALIAS,
+            FxKind::CodecRoundtrip => &CODEC,
+            FxKind::Stipple => &STIPPLE,
+            FxKind::DepthFromMotion => &DEPTH_MOTION,
+            FxKind::CustomKernel => &KERNEL,
+            FxKind::ThresholdMap => &THRESHOLD_MAP,
+            FxKind::Shader => &SHADER,
+            FxKind::Recombine => &RECOMBINE,
         }
     }
 
@@ -296,6 +421,47 @@ impl FxKind {
                 | FxKind::ParticleFlow
                 | FxKind::CoherentDiffusion
                 | FxKind::ScopeLines
+                | FxKind::StreamDamage
+                | FxKind::BitRot
+                | FxKind::Interlace
+                | FxKind::DepthFromMotion
+                | FxKind::Shader
+        )
+    }
+
+    /// Kinds with a text box (code, kernel, threshold grid, overlay text).
+    pub fn uses_text(&self) -> bool {
+        matches!(self, FxKind::TextOverlay | FxKind::CustomKernel | FxKind::ThresholdMap | FxKind::Shader)
+    }
+
+    /// Starting text for a new node of this kind ("" = keep the default).
+    pub fn default_text(&self) -> &'static str {
+        match self {
+            FxKind::CustomKernel => crate::dither::fx_extra::DEFAULT_KERNEL,
+            FxKind::ThresholdMap => crate::dither::fx_extra::DEFAULT_THRESHOLD_MAP,
+            FxKind::Shader => DEFAULT_SHADER,
+            _ => "",
+        }
+    }
+
+    /// Kinds that need the previous *input* frame (not just their own
+    /// previous output).
+    pub fn needs_prev_input(&self) -> bool {
+        matches!(self, FxKind::DepthFromMotion | FxKind::Interlace)
+    }
+
+    /// Kinds that read their own previous output.
+    pub fn needs_prev_output(&self) -> bool {
+        matches!(
+            self,
+            FxKind::Afterglow
+                | FxKind::ReactionDiffusion
+                | FxKind::CellularAutomata
+                | FxKind::ParticleFlow
+                | FxKind::CoherentDiffusion
+                | FxKind::StreamDamage
+                | FxKind::BitRot
+                | FxKind::DepthFromMotion
         )
     }
 }
@@ -346,7 +512,7 @@ fn px_at(buf: &Buffer, x: i64, y: i64) -> [f32; 4] {
 /// setting, `time` seconds, `prev` the previous output (Afterglow).
 #[allow(clippy::too_many_arguments)]
 pub fn run(kind: FxKind, img: &Buffer, guide: Option<&Buffer>, p: &[f32; 8], text: &str, time: f32, prev: Option<&Buffer>) -> Buffer {
-    run_with(kind, img, guide, p, text, time, prev, &box_blur)
+    run_with(kind, img, guide, p, text, time, prev, None, &box_blur)
 }
 
 /// `run` with a caller-supplied box blur (GPU path).
@@ -359,8 +525,10 @@ pub fn run_with(
     text: &str,
     time: f32,
     prev: Option<&Buffer>,
+    prev_src: Option<&Buffer>,
     blur: &dyn Fn(&Buffer, u32) -> Buffer,
 ) -> Buffer {
+    use crate::dither::fx_extra as x;
 
     let (w, h) = (img.width, img.height);
     // Several effects sample neighbours (x-1, x+1...); a 1-3 px image
@@ -389,6 +557,24 @@ pub fn run_with(
         FxKind::KeyMask => key_mask(img, p),
         FxKind::MaskMath => mask_math(img, guide, p, blur),
         FxKind::LumaMask => luma_mask(img, p, blur),
+        FxKind::ChromaSubsample => x::chroma_subsample(img, p),
+        FxKind::DctCrush => x::dct_crush(img, p),
+        FxKind::WaveletCrush => x::wavelet_crush(img, p),
+        FxKind::StreamDamage => x::stream_damage(img, prev, p, time),
+        FxKind::BitRot => x::bit_rot(img, prev, p, time),
+        FxKind::Interlace => x::interlace(img, prev_src, p),
+        FxKind::Aliasing => x::aliasing(img, p),
+        FxKind::Stipple => x::stipple(img, p),
+        FxKind::DepthFromMotion => x::depth_from_motion(img, prev_src, prev, p, blur),
+        FxKind::CustomKernel => x::custom_kernel(img, text, p),
+        FxKind::ThresholdMap => x::threshold_map(img, text, p),
+        FxKind::Recombine => match guide {
+            Some(g) => x::recombine(img, g, p[0].round() as u8),
+            None => img.clone(),
+        },
+        // These need the app (ffmpeg / GPU); dither-graph handles them and
+        // only falls back here, passing the picture through unchanged.
+        FxKind::CodecRoundtrip | FxKind::Shader => img.clone(),
     }
 }
 
@@ -920,7 +1106,7 @@ const FONT: &[(char, [u8; 7])] = &[
     ('|', [4, 4, 4, 4, 4, 4, 4]),
 ];
 
-fn glyph(c: char) -> Option<&'static [u8; 7]> {
+pub(crate) fn glyph(c: char) -> Option<&'static [u8; 7]> {
     let c = c.to_ascii_uppercase();
     FONT.iter().find(|(k, _)| *k == c).map(|(_, g)| g)
 }
@@ -1336,7 +1522,8 @@ fn particle_flow(img: &Buffer, prev: Option<&Buffer>, p: &[f32; 8], time: f32) -
 fn coherent(img: &Buffer, prev: Option<&Buffer>, p: &[f32; 8]) -> Buffer {
     let (w, h) = (img.width as usize, img.height as usize);
     let (memory, levels, contrast) = (p[0].clamp(-1.0, 1.0), p[1].round().clamp(2.0, 16.0), p[2]);
-    let l = luma_plane(img);
+    let space = p[3].round() as u8;
+    let l: Vec<f32> = luma_plane(img).into_iter().map(|v| crate::dither::fx_extra::tone_space(v, space)).collect();
     let pl = prev.filter(|b| b.width as usize == w && b.height as usize == h).map(luma_plane);
     let mut v: Vec<f32> = l.iter().map(|&x| ((x - 0.5) * contrast + 0.5).clamp(0.0, 1.0)).collect();
     // Bias toward (or away from) last frame's dots, then Floyd-Steinberg.
@@ -1477,6 +1664,20 @@ mod tests {
             FxKind::KeyMask,
             FxKind::MaskMath,
             FxKind::LumaMask,
+            FxKind::ChromaSubsample,
+            FxKind::DctCrush,
+            FxKind::WaveletCrush,
+            FxKind::StreamDamage,
+            FxKind::BitRot,
+            FxKind::Interlace,
+            FxKind::Aliasing,
+            FxKind::CodecRoundtrip,
+            FxKind::Stipple,
+            FxKind::DepthFromMotion,
+            FxKind::CustomKernel,
+            FxKind::ThresholdMap,
+            FxKind::Shader,
+            FxKind::Recombine,
         ] {
             let out = run(kind, &img, None, &kind.defaults(), "HELLO 42", 1.0, Some(&img));
             assert_eq!((out.width, out.height), (40, 30), "{kind:?}");

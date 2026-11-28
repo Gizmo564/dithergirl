@@ -28,6 +28,9 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
             ("Shift+R", "Randomise the selected nodes' unlocked settings"),
             ("Left / Right", "Previous / next algorithm on the selected node"),
             ("Cmd+Z / Cmd+Shift+Z", "Undo / redo"),
+            ("Right-click a node", "Node menu: presets, effect mask, apply to, bypass, frame, explain"),
+            ("Right-click empty canvas", "Add a node there"),
+            ("\\", "Flip between the A and B snapshots (Graph > Store as A / B)"),
         ],
     ),
     (
@@ -71,8 +74,10 @@ const GUIDE: &[(&str, &str)] = &[
     ),
     (
         "Masks",
-        "Masks have their own wire type (light grey). Every effect node has an 'effect mask' input: the \
-         effect only shows where the mask is white (invert, feather and amount appear on the node). Turn any \
+        "Masks have their own wire type (light grey). Right-click any effect node > Add effect mask to give \
+         it an 'effect mask' input: the effect only shows where the mask is white (invert, feather and amount \
+         appear on the node). Right-click > Apply to runs an effect on one part of the colour only (brightness, \
+         colour, hue, one channel...). Turn any \
          picture into a mask with Luma Mask (white = effect, black = none); or use Shape Mask, Paint Mask or \
          Key Mask (hue / saturation / channel), and combine or refine masks with Mask Math. Mask Merge joins \
          two whole chains by a mask.",
@@ -80,12 +85,27 @@ const GUIDE: &[(&str, &str)] = &[
     (
         "Animation",
         "LFO, Beat Pulse, Controller (MIDI/OSC) and Image Stats output values that can drive any setting \
-         (Animate settings on a node). Keyframes work the same way. Shift+Space plays.",
+         (right-click a node > Animate & randomise). A driver can also be a typed formula such as \
+         sin(t*6.28)*0.5+0.5, where t is the timeline (0..1), x is seconds and y is the frame number. \
+         Keyframes work the same way. Shift+Space plays.",
+    ),
+    (
+        "Presets, groups and Custom",
+        "Right-click a node > Save preset keeps its settings; File > Save Selection as Group keeps several \
+         nodes. Both appear in the library's Custom section (double-click to add, right-click to export or \
+         delete) and can be shared as files with Import.",
+    ),
+    (
+        "Tidying",
+        "Reroute dots (Utility) bend wires without changing anything. Right-click a node > Put in a frame \
+         draws a labelled box behind the selection; right-click the frame to rename, recolour or remove it.",
     ),
     (
         "Video",
         "Load a clip in the Video panel, set start/end, then Render. Rendering runs in the background, \
-         so you can keep working. Pre-render caches a range for smooth playback.",
+         so you can keep working. Pre-render caches a range for smooth playback. File > Load Video as Proxy \
+         edits on a half or quarter size copy (the render still uses the original). File > Render Queue \
+         lines up several renders, each with the graph as it was when queued.",
     ),
     (
         "Live",
@@ -188,7 +208,7 @@ impl NodeEditorScreen {
         }
     }
 
-    fn explain_selected(&mut self) {
+    pub(super) fn explain_selected(&mut self) {
         let sel = self.selected_existing().into_iter().next();
         match sel.and_then(|id| self.state.graph.nodes.get(id)) {
             Some(n) => {
