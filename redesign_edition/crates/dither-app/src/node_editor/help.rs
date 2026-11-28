@@ -86,7 +86,8 @@ const GUIDE: &[(&str, &str)] = &[
         "Animation",
         "LFO, Beat Pulse, Controller (MIDI/OSC) and Image Stats output values that can drive any setting \
          (right-click a node > Animate & randomise). A driver can also be a typed formula such as \
-         sin(t*6.28)*0.5+0.5, where t is the timeline (0..1), x is seconds and y is the frame number. \
+         sin(t*6.28)*0.5+0.5, where t is the timeline (0..1), x is seconds, y is the frame number, and \
+         level, bass, mid, treble and beat follow the soundtrack (Pixel Script has these too). \
          Keyframes work the same way. Shift+Space plays.",
     ),
     (

@@ -1191,6 +1191,8 @@ pub enum NodeKind {
         g: String,
         b: String,
         time: f32,
+        /// Soundtrack now: level, bass, mid, treble, beat (all 0..1).
+        sound: [f32; 5],
     },
 
     /// Image -> Image. Per-band sideways jitter + flicker (`tape::scan_jitter`).
@@ -2626,11 +2628,11 @@ impl NodeKind {
                 Ok(Value::img(crossmod::shape_mask(ow, oh, *shape, *cx, *cy, *w, *h, *angle_deg, *feather, *invert)))
             }
 
-            NodeKind::PixelScript { r, g, b, time, .. } => {
+            NodeKind::PixelScript { r, g, b, time, sound, .. } => {
                 let img = expect_image(inputs, 0)?;
                 let c = |src: &str| expr::CompiledExpr::compile(src).map_err(|e| NodeError::Expression(format!("{src}: {e:?}")));
                 let (er, eg, eb) = (c(r)?, c(g)?, c(b)?);
-                Ok(Value::img(expr::pixel_script(&img, &er, &eg, &eb, *time)))
+                Ok(Value::img(expr::pixel_script(&img, &er, &eg, &eb, *time, *sound)))
             }
 
             NodeKind::PaletteEdit { colors, locks, count, bits, live, .. } => {

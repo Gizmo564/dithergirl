@@ -1025,10 +1025,36 @@ impl NodeEditorScreen {
         tex
     }
 
+    /// Startup splash: the library tiles that get a preview picture.
+    pub fn startup_thumbnails(&self) -> Vec<EditorNodeTemplate> {
+        EditorNodeTemplate::listed()
+            .filter(|t| t.ports().1.first() == Some(&"image") && *t != EditorNodeTemplate::Group)
+            .filter(|t| !self.lib_thumbs.contains_key(t))
+            .collect()
+    }
+
+    /// Startup splash: make one library preview now (from the disk cache
+    /// when there is one). Returns the node's name for the progress line.
+    pub fn startup_make_thumbnail(&mut self, ctx: &egui::Context, t: EditorNodeTemplate) -> &'static str {
+        if !self.lib_thumbs.contains_key(&t) {
+            let tex = self.make_node_thumb(ctx, t);
+            self.lib_thumbs.insert(t, tex);
+        }
+        t.label()
+    }
+
     fn make_node_thumb(&mut self, ctx: &egui::Context, t: EditorNodeTemplate) -> Option<egui::TextureHandle> {
         let (ins, outs) = t.ports();
         if outs.first() != Some(&"image") || t == EditorNodeTemplate::Group {
             return None;
+        }
+        // Previews are cached on disk per app version, so only the first
+        // launch after an update has to render them all.
+        let cache = thumb_cache_dir().join(format!("{t:?}.png"));
+        if let Ok(img) = image::open(&cache) {
+            let rgba = img.to_rgba8();
+            let image = egui::ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], rgba.as_raw());
+            return Some(ctx.load_texture(format!("lib_thumb_{t:?}"), image, egui::TextureOptions::LINEAR));
         }
         if self.sample_img.is_none() {
             self.sample_img = Some(brand::sample_image());
@@ -1077,6 +1103,9 @@ impl NodeEditorScreen {
         let out = sc.last_result.take()?;
         if out.width < 4 || out.height < 4 {
             return None;
+        }
+        if std::fs::create_dir_all(thumb_cache_dir()).is_ok() {
+            let _ = out.to_rgba_image().save(&cache);
         }
         let image = egui::ColorImage::from_rgba_unmultiplied([out.width as usize, out.height as usize], &out.pixels);
         Some(ctx.load_texture(format!("lib_thumb_{t:?}"), image, egui::TextureOptions::LINEAR))
@@ -1347,7 +1376,7 @@ impl NodeEditorScreen {
             if tracks.len() == 1 {
                 tracks.push(Track {
                     label: "Animate any setting".into(),
-                    value: "node > Animate settings > Key here".into(),
+                    value: String::new(),
                     color: ui.visuals().weak_text_color(),
                     kind: 0,
                     node: None,
@@ -1393,21 +1422,43 @@ impl NodeEditorScreen {
                         egui::CornerRadius::same(1),
                         tr.color,
                     );
+                    // Name on the left, value on the right; the value gets
+                    // whatever room the name leaves and is cut short with
+                    // "..." so the two never overlap.
+                    let col_left = area.left() + indent + 2.0;
+                    let col_right = area.left() + label_w - 6.0;
                     let lab: String = tr.label.chars().take(24).collect();
-                    painter.text(
-                        egui::pos2(area.left() + indent + 2.0, row.center().y),
-                        egui::Align2::LEFT_CENTER,
+                    let name = painter.layout_no_wrap(
                         lab,
                         egui::FontId::proportional(12.0),
                         if tr.kind == 0 { vis.strong_text_color() } else { vis.text_color() },
                     );
-                    painter.text(
-                        egui::pos2(area.left() + label_w - 6.0, row.center().y),
-                        egui::Align2::RIGHT_CENTER,
-                        tr.value.chars().take(18).collect::<String>(),
-                        egui::FontId::monospace(10.0),
-                        vis.weak_text_color(),
-                    );
+                    let name_w = name.size().x;
+                    painter.galley(egui::pos2(col_left, row.center().y - name.size().y / 2.0), name, vis.text_color());
+                    let room = col_right - (col_left + name_w + 10.0);
+                    if !tr.value.is_empty() && room > 12.0 {
+                        let font = egui::FontId::monospace(10.0);
+                        let mut text: String = tr.value.clone();
+                        let mut g = painter.layout_no_wrap(text.clone(), font.clone(), vis.weak_text_color());
+                        while g.size().x > room && text.chars().count() > 1 {
+                            let n = text.chars().count();
+                            text = text.chars().take(n.saturating_sub(2)).collect::<String>();
+                            g = painter.layout_no_wrap(format!("{}...", text.trim_end()), font.clone(), vis.weak_text_color());
+                        }
+                        if g.size().x <= room {
+                            painter.galley(egui::pos2(col_right - g.size().x, row.center().y - g.size().y / 2.0), g, vis.weak_text_color());
+                        }
+                    }
+                    if tr.kind == 0 && tr.node.is_none() {
+                        // The empty-timeline hint goes in the lane, where there's room.
+                        painter.text(
+                            egui::pos2(lanes.left() + 8.0, row.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            "Right-click a node > Animate & randomise, then Key here to add a track.",
+                            egui::FontId::proportional(11.0),
+                            vis.weak_text_color(),
+                        );
+                    }
                     match tr.kind {
                         1 => {
                             painter.rect_filled(lane, egui::CornerRadius::same(4), tr.color.gamma_multiply(0.25));
@@ -1644,4 +1695,9 @@ impl NodeEditorScreen {
             ctx.request_repaint_after(std::time::Duration::from_millis(33));
         }
     }
+}
+
+/// Where library previews are cached (one folder per app version).
+fn thumb_cache_dir() -> PathBuf {
+    user_templates_dir().join("cache").join(format!("thumbs-{}", env!("CARGO_PKG_VERSION")))
 }

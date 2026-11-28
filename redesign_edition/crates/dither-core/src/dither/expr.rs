@@ -268,6 +268,8 @@ impl Parser {
                     Ok(Ast::Call(name, args))
                 } else if name.len() == 1 && matches!(name.as_str(), "l" | "x" | "y" | "r" | "g" | "b" | "t") {
                     Ok(Ast::Var(name.chars().next().unwrap()))
+                } else if let Some(c) = sound_var(&name) {
+                    Ok(Ast::Var(c))
                 } else {
                     Err(ExprError::UnknownVariable(name))
                 }
@@ -278,7 +280,23 @@ impl Parser {
     }
 }
 
-fn eval(ast: &Ast, v: &[f32; 7]) -> Result<f32, ExprError> {
+/// Soundtrack variables (0..1, 0 without a soundtrack) and their slot
+/// letters: level, bass, mid, treble, beat (a pulse on each bass hit).
+fn sound_var(name: &str) -> Option<char> {
+    Some(match name {
+        "level" => 'L',
+        "bass" => 'B',
+        "mid" => 'M',
+        "treble" => 'T',
+        "beat" => 'K',
+        _ => return None,
+    })
+}
+
+/// Number of variable slots: [l, x, y, r, g, b, t, level, bass, mid, treble, beat].
+pub const VARS: usize = 12;
+
+fn eval(ast: &Ast, v: &[f32; VARS]) -> Result<f32, ExprError> {
     let (l, x, y) = (v[0], v[1], v[2]);
     Ok(match ast {
         Ast::Num(n) => *n,
@@ -289,6 +307,11 @@ fn eval(ast: &Ast, v: &[f32; 7]) -> Result<f32, ExprError> {
         Ast::Var('g') => v[4],
         Ast::Var('b') => v[5],
         Ast::Var('t') => v[6],
+        Ast::Var('L') => v[7],
+        Ast::Var('B') => v[8],
+        Ast::Var('M') => v[9],
+        Ast::Var('T') => v[10],
+        Ast::Var('K') => v[11],
         Ast::Var(other) => return Err(ExprError::UnknownVariable(other.to_string())),
         Ast::Neg(a) => -eval(a, v)?,
         Ast::Add(a, b) => eval(a, v)? + eval(b, v)?,
@@ -400,12 +423,13 @@ impl CompiledExpr {
     }
 
     pub fn eval(&self, l: f32, x: f32, y: f32) -> f32 {
-        eval(&self.ast, &[l, x, y, l, l, l, 0.0]).unwrap_or(l)
+        eval(&self.ast, &[l, x, y, l, l, l, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]).unwrap_or(l)
     }
 
-    /// Evaluate with colour channels `r`,`g`,`b` and time `t` available
-    /// (`v` = [l, x, y, r, g, b, t]).
-    pub fn eval_rgb(&self, v: &[f32; 7], fallback: f32) -> f32 {
+    /// Evaluate with colour channels `r`,`g`,`b`, time `t` and the
+    /// soundtrack variables available (`v` = [l, x, y, r, g, b, t, level,
+    /// bass, mid, treble, beat]).
+    pub fn eval_rgb(&self, v: &[f32; VARS], fallback: f32) -> f32 {
         eval(&self.ast, v).unwrap_or(fallback)
     }
 }
@@ -419,6 +443,7 @@ pub fn pixel_script(
     eg: &CompiledExpr,
     eb: &CompiledExpr,
     t: f32,
+    sound: [f32; 5],
 ) -> crate::buffer::Buffer {
     let (w, h) = (buf.width as usize, buf.height as usize);
     let mut out = buf.clone();
@@ -431,7 +456,8 @@ pub fn pixel_script(
             let nx = if w > 1 { x as f32 / (w - 1) as f32 } else { 0.0 };
             let (r, g, b) = (px[0] as f32 / 255.0, px[1] as f32 / 255.0, px[2] as f32 / 255.0);
             let l = 0.299 * r + 0.587 * g + 0.114 * b;
-            let v = [l, nx, ny, r, g, b, t];
+            let [lv, bs, md, tr, bt] = sound;
+            let v = [l, nx, ny, r, g, b, t, lv, bs, md, tr, bt];
             px[0] = (er.eval_rgb(&v, r).clamp(0.0, 1.0) * 255.0).round() as u8;
             px[1] = (eg.eval_rgb(&v, g).clamp(0.0, 1.0) * 255.0).round() as u8;
             px[2] = (eb.eval_rgb(&v, b).clamp(0.0, 1.0) * 255.0).round() as u8;

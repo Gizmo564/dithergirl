@@ -947,7 +947,7 @@ impl EditorNodeTemplate {
             EditorNodeTemplate::GroupOutput => "Inside a group: whatever feeds this becomes the group's output.",
             EditorNodeTemplate::ShapeMask => "A white-on-black mask: rectangle, ellipse, linear or radial gradient, with position, size, angle and soft edge. Wire into Mask / Modulated Mix to apply an effect to part of the frame; animate it with Animate settings (keyframes). The optional 'size' input matches another image's size.",
             EditorNodeTemplate::PaintMask => "Paint a mask straight onto the preview: select this node, tick 'Paint on preview' and drag over the picture (Erase to remove). Brush strokes are saved with the project.",
-            EditorNodeTemplate::PixelScript => "Write your own effect: one expression each for the new red, green and blue, using r g b (0..1), l (brightness), x y (position 0..1), t (time 0..1) and + - * / % ^, sin cos abs min max pow clamp...",
+            EditorNodeTemplate::PixelScript => "Write your own effect: one expression each for the new red, green and blue, using r g b (0..1), l (brightness), x y (position 0..1), t (time 0..1), the soundtrack's level bass mid treble and beat (0..1) and + - * / % ^, sin cos abs min max pow clamp...",
             EditorNodeTemplate::LiveInput => "A live webcam or screen as the image source (macOS, via ffmpeg). Pick the device; the preview updates continuously.",
             EditorNodeTemplate::LineTaper => "Fades lines out toward dark areas of a guide picture and breaks them into sparse dots as they fade -- the soft-ended lines of the references. Wire the lines into 'image' and the original picture into 'guide'.",
             EditorNodeTemplate::ParticleScatter => "Glowing particles scattered over the bright parts of the picture, twinkling and drifting over time. Combine with Composite (Add/Screen) on top of your lines.",
@@ -4387,13 +4387,15 @@ impl ene::NodeDataTrait for EditorNodeData {
                         changed |= ui.add(egui::TextEdit::singleline(text).code_editor().desired_width(w)).changed();
                     });
                 }
-                let presets: [(&str, [&str; 3]); 6] = [
+                let presets: [(&str, [&str; 3]); 8] = [
                     ("Pass-through", ["r", "g", "b"]),
                     ("Invert", ["1-r", "1-g", "1-b"]),
                     ("Swap red/blue", ["b", "g", "r"]),
                     ("Psychedelic", ["0.5+0.5*sin(l*12+t*6.28)", "0.5+0.5*sin(l*12+t*6.28+2.1)", "0.5+0.5*sin(l*12+t*6.28+4.2)"]),
                     ("Thermal", ["clamp(l*3-1,0,1)", "clamp(l*3-1.5,0,1)+clamp(1-abs(l*4-1),0,1)*0.3", "clamp(1-l*2,0,1)"]),
                     ("Scan bands", ["r*(0.6+0.4*sin(y*400))", "g*(0.6+0.4*sin(y*400))", "b*(0.6+0.4*sin(y*400))"]),
+                    ("Flash on the beat", ["r+beat*0.6", "g+beat*0.6", "b+beat*0.6"]),
+                    ("Bass pulse", ["r*(0.4+bass)", "g*(0.4+bass*0.5)", "b*(0.4+treble)"]),
                 ];
                 egui::ComboBox::from_id_salt(("script_preset", node_id))
                     .selected_text("Examples...")
@@ -8212,6 +8214,28 @@ impl NodeEditorScreen {
         Self::new_with_gpu(load_app_settings())
     }
 
+    /// Like `new`, but the GPU is started later by `startup_gpu` (so the
+    /// startup splash can show while it happens).
+    pub fn new_gpu_deferred() -> Self {
+        let mut s = Self::new_with_gpu(false);
+        s.gpu_enabled = load_app_settings();
+        s
+    }
+
+    /// Start the GPU if it's turned on in Settings. Returns whether one
+    /// is running.
+    pub fn startup_gpu(&mut self) -> bool {
+        if self.gpu_enabled && self.gpu.is_none() {
+            self.gpu = crate::gpu::GpuContext::new();
+        }
+        self.gpu.is_some()
+    }
+
+    /// Whether the GPU is turned on in Settings.
+    pub fn gpu_wanted(&self) -> bool {
+        self.gpu_enabled
+    }
+
     /// `new`, choosing whether to start the GPU (thumbnail renderers don't).
     fn new_with_gpu(use_gpu: bool) -> Self {
         Self {
@@ -9208,6 +9232,28 @@ impl NodeEditorScreen {
     /// nodes): the in-progress animation's length if one is rendering,
     /// else the loaded video's length, else `fallback` (the audio's own
     /// length), times the 0..1 `current_time`.
+    /// The soundtrack at the current time: level, bass, mid, treble and a
+    /// beat pulse (0..1 each; all 0 without a soundtrack). Used by Pixel
+    /// Script and formula drivers.
+    fn sound_now(&self) -> [f32; 5] {
+        use dither_core::dither::audio::{self, AudioBand};
+        let Some((_, env)) = &self.soundtrack else { return [0.0; 5] };
+        let secs = self.timeline_seconds(Some(env.duration));
+        let s = |b| env.sample(b, secs, 0.1).clamp(0.0, 1.0);
+        // Same beats as the timeline shows (cached there; else detected now).
+        let detected;
+        let key = (env.duration.to_bits() as u64) << 32 | env.bands[0].len() as u64;
+        let beats: &[f32] = match &self.beat_cache {
+            Some((k, b)) if *k == key => b,
+            _ => {
+                detected = audio::detect_beats(env, AudioBand::Bass, 1.3, 0.2);
+                &detected
+            }
+        };
+        let beat = audio::pulse_at(beats, secs, 0.01, 0.25).clamp(0.0, 1.0);
+        [s(AudioBand::Level), s(AudioBand::Bass), s(AudioBand::Mid), s(AudioBand::Treble), beat]
+    }
+
     fn timeline_seconds(&self, fallback: Option<f32>) -> f32 {
         let total = self
             .timeline_override_secs
@@ -11276,7 +11322,7 @@ impl NodeEditorScreen {
                     "Pick a look: Graph > Templates (or Cmd+K and type a name), then tweak the settings on each node.",
                     "Right-click the canvas (or Space) to add nodes; drag between dots to wire them.",
                     "Select a node and press P to preview it; Shift+P compares it with a wipe.",
-                    "Animate: LFO / Beat Pulse / Controller nodes, or 'Animate settings' + Key here on any node. Shift+Space plays.",
+                    "Animate: LFO / Beat Pulse / Controller nodes, or right-click any node > Animate & randomise, then Key here. Shift+Space plays.",
                     "Export: Export Image / SVG, or Render Video (MP4, ProRes .mov with alpha, GIF, PNG sequence).",
                 ]
                 .iter()
@@ -15126,6 +15172,7 @@ impl NodeEditorScreen {
                     g: data.script_g.clone(),
                     b: data.script_b.clone(),
                     time: self.current_time,
+                    sound: self.sound_now(),
                 },
                 EditorNodeTemplate::LiveInput => {
                     let frame = self.live.get(&live_key(data)).and_then(|c| c.latest());
@@ -16127,7 +16174,8 @@ impl NodeEditorScreen {
                     let t = self.timeline_position();
                     let secs = self.timeline_seconds(Some(self.anim_frames as f32 / self.anim_fps.max(1.0)));
                     let frame = self.timeline_frame() as f32;
-                    let v = e.eval_rgb(&[0.0, secs, frame, 0.0, 0.0, 0.0, t], 0.0);
+                    let [lv, bs, md, tr, bt] = self.sound_now();
+                    let v = e.eval_rgb(&[0.0, secs, frame, 0.0, 0.0, 0.0, t, lv, bs, md, tr, bt], 0.0);
                     let v = v.clamp(0.0, 1.0).powf(drv.curve.max(0.01));
                     values.push((k, drv.min + (drv.max - drv.min) * v));
                     continue;

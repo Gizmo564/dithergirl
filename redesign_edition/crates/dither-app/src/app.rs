@@ -32,6 +32,25 @@ pub struct DitherApp {
     /// When the current graph was last autosaved to the recovery file, so
     /// we only write every `AUTOSAVE_INTERVAL` rather than every frame.
     last_autosave: std::time::Instant,
+    /// The loading screen shown until startup work is finished.
+    startup: Option<Startup>,
+}
+
+/// Startup work, done one step per frame so the loading screen can show
+/// what's happening (see `startup_ui`).
+struct Startup {
+    /// 0 presets, 1 GPU, 2 list previews (ffmpeg check starts in the background), 3 node previews, 4 done.
+    step: usize,
+    /// Whether the current step's message has been on screen for a frame
+    /// (work for a step runs on the frame after its message appears).
+    shown: bool,
+    thumbs: Vec<crate::node_editor::EditorNodeTemplate>,
+    next_thumb: usize,
+    last_thumb: &'static str,
+    /// Things worth telling the user (e.g. no GPU), kept on screen.
+    notes: Vec<String>,
+    started: std::time::Instant,
+    step_started: std::time::Instant,
 }
 
 /// How often the working graph is written to the crash-recovery file.
@@ -40,10 +59,7 @@ const AUTOSAVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30
 impl DitherApp {
     pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
         dither_graph::set_codec_hook(crate::video::codec_roundtrip);
-        let status = match write_builtin_presets() {
-            Ok(dir) => format!("Ready. Built-in presets available in {}", dir.display()),
-            Err(e) => format!("Ready. (Could not write presets/ folder: {e})"),
-        };
+        let now = std::time::Instant::now();
 
         Self {
             mode: AppMode::NodeEditor,
@@ -53,11 +69,122 @@ impl DitherApp {
             selected_preset: None,
             source_texture: None,
             result_texture: None,
-            status,
-            node_editor: NodeEditorScreen::new(),
+            status: "Ready.".to_owned(),
+            node_editor: NodeEditorScreen::new_gpu_deferred(),
             pattern_scale: 1,
-            last_autosave: std::time::Instant::now(),
+            last_autosave: now,
+            startup: Some(Startup {
+                step: 0,
+                shown: false,
+                thumbs: Vec::new(),
+                next_thumb: 0,
+                last_thumb: "",
+                notes: Vec::new(),
+                started: now,
+                step_started: now,
+            }),
         }
+    }
+
+    /// The loading screen. Returns `true` while it's still showing.
+    fn startup_ui(&mut self, ctx: &egui::Context, top_ui: &mut egui::Ui) -> bool {
+        let Some(st) = self.startup.as_mut() else { return false };
+        // 1) Do the step whose message was shown last frame.
+        if st.shown {
+            let finish_step = |st: &mut Startup, name: &str| {
+                eprintln!("startup: {name} took {:.2}s", st.step_started.elapsed().as_secs_f32());
+                st.step += 1;
+                st.step_started = std::time::Instant::now();
+            };
+            match st.step {
+                0 => {
+                    self.status = match write_builtin_presets() {
+                        Ok(dir) => format!("Ready. Built-in presets available in {}", dir.display()),
+                        Err(e) => format!("Ready. (Could not write presets/ folder: {e})"),
+                    };
+                    finish_step(st, "presets");
+                }
+                1 => {
+                    if self.node_editor.gpu_wanted() && !self.node_editor.startup_gpu() {
+                        st.notes.push("No usable graphics card found, so effects run on the CPU (slower).".to_owned());
+                    }
+                    finish_step(st, "GPU");
+                }
+                2 => {
+                    // Finding and checking ffmpeg took ~1.5 s (it verifies the
+                    // 80 MB binaries), so it runs in the background; video
+                    // features report a missing ffmpeg when you use them.
+                    std::thread::spawn(|| {
+                        let t0 = std::time::Instant::now();
+                        let ok = crate::video::ensure_tools().is_ok();
+                        eprintln!("startup: ffmpeg check (background) took {:.2}s, found: {ok}", t0.elapsed().as_secs_f32());
+                    });
+                    st.thumbs = self.node_editor.startup_thumbnails();
+                    finish_step(st, "listing previews");
+                }
+                3 => {
+                    // As many previews as fit in ~40 ms, so the bar keeps moving.
+                    let t0 = std::time::Instant::now();
+                    while st.next_thumb < st.thumbs.len() && t0.elapsed().as_millis() < 40 {
+                        let t = st.thumbs[st.next_thumb];
+                        st.last_thumb = self.node_editor.startup_make_thumbnail(ctx, t);
+                        st.next_thumb += 1;
+                    }
+                    if st.next_thumb >= st.thumbs.len() {
+                        finish_step(st, "node previews");
+                    }
+                }
+                _ => {}
+            }
+        }
+        if st.step >= 4 {
+            eprintln!("startup: ready after {:.2}s", st.started.elapsed().as_secs_f32());
+            self.startup = None;
+            return false;
+        }
+        // 2) Show what happens next.
+        let (done, total) = (st.step as f32 + if st.step == 3 { st.next_thumb as f32 / st.thumbs.len().max(1) as f32 } else { 0.0 }, 4.0);
+        let line = match st.step {
+            0 => "Setting up your presets folder...".to_owned(),
+            1 => if self.node_editor.gpu_wanted() {
+                "Starting the graphics card (GPU)... this can take a few seconds the first time.".to_owned()
+            } else {
+                "GPU is off in Settings; skipping.".to_owned()
+            },
+            2 => "Preparing the node library...".to_owned(),
+            _ => {
+                let n = st.thumbs.len();
+                if st.next_thumb == 0 {
+                    format!("Drawing the node library previews (0 of {n})...")
+                } else {
+                    format!("Drawing the node library previews ({} of {n}): {}", st.next_thumb, st.last_thumb)
+                }
+            }
+        };
+        let notes = st.notes.clone();
+        st.shown = true;
+        egui::CentralPanel::default().show_inside(top_ui, |ui| {
+            ui.vertical_centered(|ui| {
+                ui.add_space((ui.available_height() * 0.3).max(20.0));
+                crate::brand::wordmark(ui, 48.0);
+                ui.label(egui::RichText::new(crate::brand::TAGLINE).weak());
+                ui.add_space(24.0);
+                ui.add(egui::ProgressBar::new(done / total).desired_width(420.0).show_percentage());
+                ui.add_space(8.0);
+                ui.label(line);
+                for n in &notes {
+                    ui.label(egui::RichText::new(n).small().color(egui::Color32::from_rgb(230, 170, 60)));
+                }
+                ui.add_space(16.0);
+                ui.label(
+                    egui::RichText::new("The first launch after an update takes longest; previews are saved for next time.")
+                        .small()
+                        .weak(),
+                );
+            });
+        });
+        ctx.request_repaint();
+        true
     }
 
     /// Path of the crash-recovery autosave file (in the OS temp dir).
@@ -427,6 +554,9 @@ impl eframe::App for DitherApp {
         let ctx = top_ui.ctx().clone();
         let ctx = &ctx;
 
+        if self.startup_ui(ctx, top_ui) {
+            return;
+        }
         self.maybe_autosave();
 
         // App-wide shortcuts (ignored while typing in a text field).
