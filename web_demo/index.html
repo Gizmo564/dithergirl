@@ -1126,7 +1126,7 @@ function openProject(f) {
 // ---------- download button: pick the visitor's platform from the latest GitHub release ----------
 const REPO = 'Gizmo564/dithergirl', RELEASES = `https://github.com/${REPO}/releases/latest`;
 const PLATFORMS = [
-  { id: 'windows', name: 'Windows', re: /\.(exe|msi)$|win/i },
+  { id: 'windows', name: 'Windows', re: /\.(exe|msi)$|windows|win(32|64)|[-_.]win[-_.]/i },
   { id: 'mac', name: 'macOS', re: /\.dmg$|mac|darwin|\.app\.zip$/i },
   { id: 'linux', name: 'Linux', re: /\.appimage$|\.deb$|\.rpm$|linux/i },
 ];
