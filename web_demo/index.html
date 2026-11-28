@@ -1155,12 +1155,12 @@ function showDownloads(rel) {
 }
 function detectDownload() {
   showDownloads(null); // right away, with the releases page as the target
-  let cached = null; try { cached = JSON.parse(localStorage.getItem('dithergirl-release') || 'null'); } catch (e) {}
-  if (cached && Date.now() - cached.at < 3600e3) return showDownloads(cached.rel);
+  let cached = null; try { cached = JSON.parse(localStorage.getItem('dithergirl-release-2') || 'null'); } catch (e) {}
+  if (cached && Date.now() - cached.at < 300e3) return showDownloads(cached.rel);
   fetch(`https://api.github.com/repos/${REPO}/releases/latest`).then((r) => r.ok ? r.json() : null).then((rel) => {
     if (!rel) return;
     const slim = { tag_name: rel.tag_name, assets: (rel.assets || []).map((a) => ({ name: a.name, browser_download_url: a.browser_download_url })) };
-    try { localStorage.setItem('dithergirl-release', JSON.stringify({ at: Date.now(), rel: slim })); } catch (e) {}
+    try { localStorage.setItem('dithergirl-release-2', JSON.stringify({ at: Date.now(), rel: slim })); } catch (e) {}
     showDownloads(slim);
   }).catch(() => {});
 }
