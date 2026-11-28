@@ -976,7 +976,7 @@ dependencies = [
 
 [[package]]
 name = "dither-app"
-version = "0.1.2"
+version = "0.1.4"
 dependencies = [
  "bytemuck",
  "dither-core",
