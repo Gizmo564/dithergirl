@@ -1,3 +1,5 @@
+use rayon::prelude::*;
+
 /// "Modulated Diffuse" style: horizontal wave-line dithering where each
 /// scanline's phase is warped by local luminance, producing the
 /// moire/interference-pattern look requested as a reference style
@@ -20,34 +22,30 @@ pub fn modulated_diffuse(
     mod_warp: Option<(&[f32], u32, u32)>,
 ) -> Vec<f32> {
     let w = width as usize;
-    let h = height as usize;
-    let mut mask = vec![0.0f32; w * h];
-
-    for y in 0..h {
-        for x in 0..w {
-            let idx = y * w + x;
-            let luminance = gray[idx].clamp(0.0, 1.0);
-
+    let mut mask = vec![0.0f32; gray.len()];
+    if w == 0 {
+        return mask;
+    }
+    mask.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
+        for (x, m) in row.iter_mut().enumerate() {
+            let luminance = gray[y * w + x].clamp(0.0, 1.0);
             let local_line = match mod_line {
-                Some((m, mw, mh)) => line_scale * sample_field(m, mw, mh, x as u32, y as u32, width, height),
+                Some((mm, mw, mh)) => line_scale * sample_field(mm, mw, mh, x as u32, y as u32, width, height),
                 None => line_scale,
             }
             .max(0.5);
             let local_warp = match mod_warp {
-                Some((m, mw, mh)) => warp_scale * sample_field(m, mw, mh, x as u32, y as u32, width, height),
+                Some((mm, mw, mh)) => warp_scale * sample_field(mm, mw, mh, x as u32, y as u32, width, height),
                 None => warp_scale,
             };
-
             // Warp the line's phase by local luminance so brighter
             // regions push the wave crest outward, and threshold
             // luminance against the wave to decide black/white.
             let phase = (y as f32 / local_line) + luminance * local_warp;
             let wave = 0.5 + 0.5 * (phase * std::f32::consts::TAU).sin();
-
-            mask[idx] = if luminance > wave { 1.0 } else { 0.0 };
+            *m = if luminance > wave { 1.0 } else { 0.0 };
         }
-    }
-
+    });
     mask
 }
 

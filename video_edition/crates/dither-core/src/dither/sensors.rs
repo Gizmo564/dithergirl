@@ -18,6 +18,7 @@
 //! math rather than widen an existing function's visibility for a
 //! single new caller.
 
+use rayon::prelude::*;
 use crate::Buffer;
 use serde::{Deserialize, Serialize};
 
@@ -219,6 +220,46 @@ fn block_average(data: &[f32], width: u32, height: u32, area: u32) -> Vec<f32> {
 /// assumes for a grayscale/threshold buffer. Not tied to any one
 /// `SensorKind` -- works on any grayscale value map, including a
 /// `Grayscale` node's output or another `SensorAdjust`'s output.
+/// Mean of each pixel's horizontal window `[x-r, x+r]` clipped to the
+/// row (out-of-range samples are skipped, not clamped), via a running
+/// sum; rows in parallel.
+fn mean_rows(src: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
+    let mut dst = vec![0.0f32; src.len()];
+    if w == 0 || h == 0 {
+        return dst;
+    }
+    dst.par_chunks_mut(w).zip(src.par_chunks(w)).for_each(|(out_row, row)| {
+        let mut sum: f64 = row[..=r.min(w - 1)].iter().map(|&v| v as f64).sum();
+        for x in 0..w {
+            let lo = x.saturating_sub(r);
+            let hi = (x + r).min(w - 1);
+            out_row[x] = (sum / (hi - lo + 1) as f64) as f32;
+            // Slide: drop x-r, add x+r+1.
+            if x >= r {
+                sum -= row[x - r] as f64;
+            }
+            if x + r + 1 < w {
+                sum += row[x + r + 1] as f64;
+            }
+        }
+    });
+    dst
+}
+
+/// Transpose a `w x h` row-major f32 grid into `h x w`.
+fn transpose_f32(src: &[f32], w: usize, h: usize) -> Vec<f32> {
+    let mut dst = vec![0.0f32; src.len()];
+    if w == 0 || h == 0 {
+        return dst;
+    }
+    dst.par_chunks_mut(h).enumerate().for_each(|(sx, row)| {
+        for (sy, v) in row.iter_mut().enumerate() {
+            *v = src[sy * w + sx];
+        }
+    });
+    dst
+}
+
 pub fn sensor_adjust(data: &[f32], width: u32, height: u32, gain: f32, gamma: f32, smooth_radius: u32, invert: bool) -> Vec<f32> {
     let mut out: Vec<f32> = data.iter().map(|v| (v * gain).clamp(0.0, 1.0)).collect();
 
@@ -231,29 +272,14 @@ pub fn sensor_adjust(data: &[f32], width: u32, height: u32, gain: f32, gamma: f3
     if smooth_radius > 0 {
         let (w, h) = (width as usize, height as usize);
         if w > 0 && h > 0 {
-            let r = smooth_radius as i32;
-            let src = out.clone();
-            for y in 0..h {
-                for x in 0..w {
-                    let mut sum = 0.0f32;
-                    let mut count = 0.0f32;
-                    for dy in -r..=r {
-                        let yy = y as i32 + dy;
-                        if yy < 0 || yy >= h as i32 {
-                            continue;
-                        }
-                        for dx in -r..=r {
-                            let xx = x as i32 + dx;
-                            if xx < 0 || xx >= w as i32 {
-                                continue;
-                            }
-                            sum += src[yy as usize * w + xx as usize];
-                            count += 1.0;
-                        }
-                    }
-                    out[y * w + x] = if count > 0.0 { (sum / count).clamp(0.0, 1.0) } else { 0.0 };
-                }
-            }
+            // Separable sliding-window mean (rows, transpose, rows,
+            // transpose back): identical to the old 2D window average
+            // that skips out-of-bounds samples, but O(1) per pixel
+            // instead of O(radius^2), and parallel.
+            let r = smooth_radius as usize;
+            let horiz = mean_rows(&out, w, h, r);
+            let vert_t = mean_rows(&transpose_f32(&horiz, w, h), h, w, r);
+            out = transpose_f32(&vert_t, h, w).into_iter().map(|v| v.clamp(0.0, 1.0)).collect();
         }
     }
 
@@ -316,8 +342,8 @@ pub fn field_generate(width: u32, height: u32, kind: FieldKind, cx: f32, cy: f32
     // Normalize so a Linear ramp spans exactly one 0..1 sweep across the
     // frame's projection onto the angle direction before `scale`/`phase`.
     let diag = ((w * w + h * h) as f32).sqrt().max(1.0);
-    for y in 0..h {
-        for x in 0..w {
+    out.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
+        for (x, slot) in row.iter_mut().enumerate() {
             // Pixel center in [0,1] space.
             let u = (x as f32 + 0.5) / w as f32;
             let v = (y as f32 + 0.5) / h as f32;
@@ -340,9 +366,9 @@ pub fn field_generate(width: u32, height: u32, kind: FieldKind, cx: f32, cy: f32
                     triangle01((a * scale + phase).rem_euclid(1.0))
                 }
             };
-            out[y * w + x] = raw.clamp(0.0, 1.0);
+            *slot = raw.clamp(0.0, 1.0);
         }
-    }
+    });
     out
 }
 
@@ -438,15 +464,48 @@ pub fn mod_math(a: &[f32], aw: u32, ah: u32, b: &[f32], bw: u32, bh: u32, out_w:
     let (w, h) = (out_w.max(1) as usize, out_h.max(1) as usize);
     let mut out = vec![0.0f32; w * h];
     let mix = mix.clamp(0.0, 1.0);
-    for y in 0..h {
-        for x in 0..w {
+    out.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
+        for (x, slot) in row.iter_mut().enumerate() {
             let u = (x as f32 + 0.5) / w as f32;
             let v = (y as f32 + 0.5) / h as f32;
             let av = sample_nearest(a, aw, ah, u, v);
             let bv = sample_nearest(b, bw, bh, u, v);
             let r = op.apply(av, bv);
-            out[y * w + x] = (av * (1.0 - mix) + r * mix).clamp(0.0, 1.0);
+            *slot = (av * (1.0 - mix) + r * mix).clamp(0.0, 1.0);
+        }
+    });
+    out
+}
+
+/// Evaluate a piecewise-linear keyframe curve at position `t` in
+/// `[0, 1]`. Each control point is `(t, v)` with both in `[0, 1]`;
+/// `t` is "how far through the video" and `v` is the value the curve
+/// outputs there. Points need not be pre-sorted. Before the first / after
+/// the last point the value clamps to that endpoint. This is what the
+/// Curve node uses to turn a shape you draw into a per-frame modulation
+/// value (see the `dither-app` Curve node + its time injection).
+pub fn curve_eval(points: &[(f32, f32)], t: f32) -> f32 {
+    if points.is_empty() {
+        return 0.5;
+    }
+    let mut pts: Vec<(f32, f32)> = points.to_vec();
+    pts.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    let t = t.clamp(0.0, 1.0);
+    if t <= pts[0].0 {
+        return pts[0].1.clamp(0.0, 1.0);
+    }
+    let last = pts.len() - 1;
+    if t >= pts[last].0 {
+        return pts[last].1.clamp(0.0, 1.0);
+    }
+    for w in pts.windows(2) {
+        let (t0, v0) = w[0];
+        let (t1, v1) = w[1];
+        if t >= t0 && t <= t1 {
+            let span = (t1 - t0).max(1e-6);
+            let f = (t - t0) / span;
+            return (v0 + (v1 - v0) * f).clamp(0.0, 1.0);
         }
     }
-    out
+    pts[last].1.clamp(0.0, 1.0)
 }

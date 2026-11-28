@@ -11,6 +11,7 @@
 //! intentionally minimal -- numbers, the variables `l`/`x`/`y`, `+ - * /
 //! ^ %`, unary `-`, parens, and a fixed set of named functions.
 
+use rayon::prelude::*;
 use std::fmt;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -265,7 +266,7 @@ impl Parser {
                     }
                     self.expect(&Token::RParen)?;
                     Ok(Ast::Call(name, args))
-                } else if name.len() == 1 && matches!(name.as_str(), "l" | "x" | "y") {
+                } else if name.len() == 1 && matches!(name.as_str(), "l" | "x" | "y" | "r" | "g" | "b" | "t") {
                     Ok(Ast::Var(name.chars().next().unwrap()))
                 } else {
                     Err(ExprError::UnknownVariable(name))
@@ -277,38 +278,43 @@ impl Parser {
     }
 }
 
-fn eval(ast: &Ast, l: f32, x: f32, y: f32) -> Result<f32, ExprError> {
+fn eval(ast: &Ast, v: &[f32; 7]) -> Result<f32, ExprError> {
+    let (l, x, y) = (v[0], v[1], v[2]);
     Ok(match ast {
         Ast::Num(n) => *n,
         Ast::Var('l') => l,
         Ast::Var('x') => x,
         Ast::Var('y') => y,
+        Ast::Var('r') => v[3],
+        Ast::Var('g') => v[4],
+        Ast::Var('b') => v[5],
+        Ast::Var('t') => v[6],
         Ast::Var(other) => return Err(ExprError::UnknownVariable(other.to_string())),
-        Ast::Neg(a) => -eval(a, l, x, y)?,
-        Ast::Add(a, b) => eval(a, l, x, y)? + eval(b, l, x, y)?,
-        Ast::Sub(a, b) => eval(a, l, x, y)? - eval(b, l, x, y)?,
-        Ast::Mul(a, b) => eval(a, l, x, y)? * eval(b, l, x, y)?,
+        Ast::Neg(a) => -eval(a, v)?,
+        Ast::Add(a, b) => eval(a, v)? + eval(b, v)?,
+        Ast::Sub(a, b) => eval(a, v)? - eval(b, v)?,
+        Ast::Mul(a, b) => eval(a, v)? * eval(b, v)?,
         Ast::Div(a, b) => {
-            let denom = eval(b, l, x, y)?;
+            let denom = eval(b, v)?;
             if denom == 0.0 {
                 0.0
             } else {
-                eval(a, l, x, y)? / denom
+                eval(a, v)? / denom
             }
         }
         Ast::Rem(a, b) => {
-            let denom = eval(b, l, x, y)?;
+            let denom = eval(b, v)?;
             if denom == 0.0 {
                 0.0
             } else {
-                eval(a, l, x, y)?.rem_euclid(denom)
+                eval(a, v)?.rem_euclid(denom)
             }
         }
-        Ast::Pow(a, b) => eval(a, l, x, y)?.powf(eval(b, l, x, y)?),
+        Ast::Pow(a, b) => eval(a, v)?.powf(eval(b, v)?),
         Ast::Call(name, args) => {
             let vals = args
                 .iter()
-                .map(|a| eval(a, l, x, y))
+                .map(|a| eval(a, v))
                 .collect::<Result<Vec<_>, _>>()?;
             call_fn(name, &vals)?
         }
@@ -394,8 +400,44 @@ impl CompiledExpr {
     }
 
     pub fn eval(&self, l: f32, x: f32, y: f32) -> f32 {
-        eval(&self.ast, l, x, y).unwrap_or(l)
+        eval(&self.ast, &[l, x, y, l, l, l, 0.0]).unwrap_or(l)
     }
+
+    /// Evaluate with colour channels `r`,`g`,`b` and time `t` available
+    /// (`v` = [l, x, y, r, g, b, t]).
+    pub fn eval_rgb(&self, v: &[f32; 7], fallback: f32) -> f32 {
+        eval(&self.ast, v).unwrap_or(fallback)
+    }
+}
+
+/// Pixel Script: three expressions (for R, G, B) evaluated per pixel with
+/// variables `r g b` (0..1), `l` (luma), `x y` (0..1 across the image)
+/// and `t` (timeline 0..1).
+pub fn pixel_script(
+    buf: &crate::buffer::Buffer,
+    er: &CompiledExpr,
+    eg: &CompiledExpr,
+    eb: &CompiledExpr,
+    t: f32,
+) -> crate::buffer::Buffer {
+    let (w, h) = (buf.width as usize, buf.height as usize);
+    let mut out = buf.clone();
+    if w == 0 {
+        return out;
+    }
+    out.pixels.par_chunks_mut(w * 4).enumerate().for_each(|(y, row)| {
+        let ny = if h > 1 { y as f32 / (h - 1) as f32 } else { 0.0 };
+        for (x, px) in row.chunks_exact_mut(4).enumerate() {
+            let nx = if w > 1 { x as f32 / (w - 1) as f32 } else { 0.0 };
+            let (r, g, b) = (px[0] as f32 / 255.0, px[1] as f32 / 255.0, px[2] as f32 / 255.0);
+            let l = 0.299 * r + 0.587 * g + 0.114 * b;
+            let v = [l, nx, ny, r, g, b, t];
+            px[0] = (er.eval_rgb(&v, r).clamp(0.0, 1.0) * 255.0).round() as u8;
+            px[1] = (eg.eval_rgb(&v, g).clamp(0.0, 1.0) * 255.0).round() as u8;
+            px[2] = (eb.eval_rgb(&v, b).clamp(0.0, 1.0) * 255.0).round() as u8;
+        }
+    });
+    out
 }
 
 /// Run a compiled expression over every pixel of a grayscale/luminance
@@ -406,15 +448,15 @@ pub fn apply_expr(gray: &[f32], width: u32, height: u32, expr: &CompiledExpr) ->
     let w = width as usize;
     let h = height as usize;
     let mut out = vec![0.0f32; gray.len()];
-
-    for y in 0..h {
-        let ny = if h > 1 { y as f32 / (h - 1) as f32 } else { 0.0 };
-        for x in 0..w {
-            let nx = if w > 1 { x as f32 / (w - 1) as f32 } else { 0.0 };
-            let idx = y * w + x;
-            out[idx] = expr.eval(gray[idx], nx, ny).clamp(0.0, 1.0);
-        }
+    if w == 0 {
+        return out;
     }
-
+    out.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
+        let ny = if h > 1 { y as f32 / (h - 1) as f32 } else { 0.0 };
+        for (x, v) in row.iter_mut().enumerate() {
+            let nx = if w > 1 { x as f32 / (w - 1) as f32 } else { 0.0 };
+            *v = expr.eval(gray[y * w + x], nx, ny).clamp(0.0, 1.0);
+        }
+    });
     out
 }

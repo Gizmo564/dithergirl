@@ -28,7 +28,7 @@ fn make_gradient(width: u32, height: u32) -> Buffer {
 
 fn unwrap_image(value: Value) -> Buffer {
     match value {
-        Value::Image(b) => b,
+        Value::Image(b) => std::sync::Arc::unwrap_or_clone(b),
         other => panic!("expected Value::Image, got {}", other.type_name()),
     }
 }
@@ -40,11 +40,12 @@ fn floyd_steinberg_via_graph_matches_hardcoded_preset() {
 
     let mut graph = Graph::new();
     let input = graph.add_node(NodeKind::ImageInput {
-        image: source.clone(),
+        image: std::sync::Arc::new(source.clone()),
     });
     let diffuse = graph.add_node(NodeKind::ErrorDiffusion {
         input: Some(InputRef::new(input)),
         kernel: error_diffusion::FLOYD_STEINBERG,
+        serpentine: false,
     });
     let output = graph.add_node(NodeKind::ImageOutput {
         input: Some(InputRef::new(diffuse)),
@@ -64,7 +65,7 @@ fn bayer_4x4_via_graph_matches_hardcoded_preset() {
 
     let mut graph = Graph::new();
     let input = graph.add_node(NodeKind::ImageInput {
-        image: source.clone(),
+        image: std::sync::Arc::new(source.clone()),
     });
     let pattern = graph.add_node(NodeKind::BayerPattern {
         size: 4,
@@ -92,7 +93,7 @@ fn random_threshold_via_graph_is_correctly_shaped_binary_mask() {
 
     let mut graph = Graph::new();
     let input = graph.add_node(NodeKind::ImageInput {
-        image: source.clone(),
+        image: std::sync::Arc::new(source.clone()),
     });
     let random = graph.add_node(NodeKind::RandomThreshold {
         input: Some(InputRef::new(input)),
@@ -133,11 +134,12 @@ fn changing_an_upstream_node_invalidates_the_downstream_cache() {
 
     let mut graph = Graph::new();
     let input = graph.add_node(NodeKind::ImageInput {
-        image: source.clone(),
+        image: std::sync::Arc::new(source.clone()),
     });
     let diffuse = graph.add_node(NodeKind::ErrorDiffusion {
         input: Some(InputRef::new(input)),
         kernel: error_diffusion::FLOYD_STEINBERG,
+        serpentine: false,
     });
     let output = graph.add_node(NodeKind::ImageOutput {
         input: Some(InputRef::new(diffuse)),
@@ -159,6 +161,7 @@ fn changing_an_upstream_node_invalidates_the_downstream_cache() {
         NodeKind::ErrorDiffusion {
             input: Some(InputRef::new(input)),
             kernel: error_diffusion::ATKINSON,
+            serpentine: false,
         },
     );
 

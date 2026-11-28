@@ -1,0 +1,62 @@
+{
+  "name": "Classic Mac 1-bit",
+  "description": "Crisp black & white Atkinson dithering with a contrast boost -- the original Macintosh look.",
+  "tags": [
+    "1-bit",
+    "retro"
+  ],
+  "graph": {
+    "nodes": [
+      {
+        "id": 0,
+        "template": "ImageInput",
+        "x": 40,
+        "y": 160
+      },
+      {
+        "id": 1,
+        "template": "BrightnessContrast",
+        "x": 290,
+        "y": 160,
+        "brightness": 0.0,
+        "contrast": 1.25
+      },
+      {
+        "id": 2,
+        "template": "ErrorDiffusion",
+        "x": 540,
+        "y": 160,
+        "kernel_choice": "Atkinson",
+        "error_serpentine": true
+      },
+      {
+        "id": 3,
+        "template": "ImageOutput",
+        "x": 790,
+        "y": 160
+      }
+    ],
+    "connections": [
+      {
+        "from_node": 0,
+        "from_port": "image",
+        "to_node": 1,
+        "to_port": "image"
+      },
+      {
+        "from_node": 1,
+        "from_port": "image",
+        "to_node": 2,
+        "to_port": "image"
+      },
+      {
+        "from_node": 2,
+        "from_port": "image",
+        "to_node": 3,
+        "to_port": "image"
+      }
+    ],
+    "active_output": 3,
+    "linear_dither": true
+  }
+}

@@ -6,3 +6,4 @@ description = "Headless node graph engine for building dithering algorithms from
 
 [dependencies]
 dither-core = { path = "../dither-core" }
+rayon = "1"

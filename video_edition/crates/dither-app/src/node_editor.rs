@@ -20,7 +20,7 @@
 //! call, since node identity is preserved by the id_map).
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use dither_core::dither::composite::CompositeMode;
@@ -31,12 +31,14 @@ use dither_graph as dgraph;
 use egui_node_editor as ene;
 use serde::{Deserialize, Serialize};
 
-use crate::project::{ProjectConnection, ProjectFile, ProjectNode};
+use crate::project::{ParamDriver, ProjectConnection, ProjectFile, ProjectNode};
 // `NodeTemplateTrait` provides `node_graph_label`/`user_data`/`build_node`,
 // which `add_node_from_template` below calls directly on an
 // `EditorNodeTemplate` value (outside of any context where the trait is
 // already in scope via `ene::` qualification) -- needs an explicit import.
 use egui_node_editor::NodeTemplateTrait;
+
+mod help;
 
 // ---------------------------------------------------------------------
 // Data types carried on wires (mirrors dither_graph::Value, minus the
@@ -93,7 +95,32 @@ impl EditorDataType {
     }
 }
 
-pub struct EditorUserState;
+/// Per-frame UI state handed to node widgets. `selected` mirrors the
+/// editor's current selection so `bottom_ui` can show the solo
+/// "Preview" button only on selected nodes.
+#[derive(Default)]
+pub struct EditorUserState {
+    pub selected: Vec<ene::NodeId>,
+    /// Modulation-source nodes (uid, label) for the parameter-driver picker.
+    pub mod_sources: Vec<(u64, String)>,
+    /// Timeline position (0..1) for keyframing.
+    pub time: f32,
+    /// Latest controller values (key -> 0..1) for Controller node readouts.
+    pub ctrl_values: HashMap<String, f32>,
+    /// Status of the MIDI/OSC listener.
+    pub ctrl_info: String,
+    /// Live capture devices (index, name).
+    pub live_devices: Vec<(String, String)>,
+    /// File name of the loaded video, for the Video Frame In node.
+    pub video_name: Option<String>,
+    /// Current UI theme (for node title colours).
+    pub theme: u8,
+    /// Per-node output thumbnails and "what's flowing out" text.
+    pub node_thumbs: HashMap<ene::NodeId, (egui::TextureId, egui::Vec2)>,
+    pub node_info: HashMap<ene::NodeId, String>,
+    /// Live capture status per capture key (see `live_key`).
+    pub live_status: HashMap<String, (bool, String)>,
+}
 
 impl ene::DataTypeTrait<EditorUserState> for EditorDataType {
     fn data_type_color(&self, _user_state: &mut EditorUserState) -> egui::Color32 {
@@ -169,15 +196,37 @@ pub enum KernelChoice {
     JarvisJudiceNinke,
     Stucki,
     Sierra,
+    Burkes,
+    SierraTwoRow,
+    SierraLite,
+    StevensonArce,
+    FalseFloydSteinberg,
+    Fan,
+    ShiauFan,
+    ShiauFan2,
+    AtkinsonWide,
+    Horizontal1D,
+    Vertical1D,
 }
 
 impl KernelChoice {
-    pub const ALL: [KernelChoice; 5] = [
+    pub const ALL: [KernelChoice; 16] = [
         KernelChoice::FloydSteinberg,
         KernelChoice::Atkinson,
         KernelChoice::JarvisJudiceNinke,
         KernelChoice::Stucki,
         KernelChoice::Sierra,
+        KernelChoice::Burkes,
+        KernelChoice::SierraTwoRow,
+        KernelChoice::SierraLite,
+        KernelChoice::StevensonArce,
+        KernelChoice::FalseFloydSteinberg,
+        KernelChoice::Fan,
+        KernelChoice::ShiauFan,
+        KernelChoice::ShiauFan2,
+        KernelChoice::AtkinsonWide,
+        KernelChoice::Horizontal1D,
+        KernelChoice::Vertical1D,
     ];
 
     fn label(&self) -> &'static str {
@@ -187,6 +236,17 @@ impl KernelChoice {
             KernelChoice::JarvisJudiceNinke => "Jarvis-Judice-Ninke",
             KernelChoice::Stucki => "Stucki",
             KernelChoice::Sierra => "Sierra",
+            KernelChoice::Burkes => "Burkes",
+            KernelChoice::SierraTwoRow => "Sierra Two-Row",
+            KernelChoice::SierraLite => "Sierra Lite",
+            KernelChoice::StevensonArce => "Stevenson-Arce",
+            KernelChoice::FalseFloydSteinberg => "False Floyd-Steinberg",
+            KernelChoice::Fan => "Fan",
+            KernelChoice::ShiauFan => "Shiau-Fan",
+            KernelChoice::ShiauFan2 => "Shiau-Fan 2",
+            KernelChoice::AtkinsonWide => "Atkinson Wide",
+            KernelChoice::Horizontal1D => "1D horizontal (streaks)",
+            KernelChoice::Vertical1D => "1D vertical (streaks)",
         }
     }
 
@@ -197,6 +257,17 @@ impl KernelChoice {
             KernelChoice::JarvisJudiceNinke => error_diffusion::JARVIS_JUDICE_NINKE,
             KernelChoice::Stucki => error_diffusion::STUCKI,
             KernelChoice::Sierra => error_diffusion::SIERRA,
+            KernelChoice::Burkes => error_diffusion::BURKES,
+            KernelChoice::SierraTwoRow => error_diffusion::SIERRA_TWO_ROW,
+            KernelChoice::SierraLite => error_diffusion::SIERRA_LITE,
+            KernelChoice::StevensonArce => error_diffusion::STEVENSON_ARCE,
+            KernelChoice::FalseFloydSteinberg => error_diffusion::FALSE_FLOYD_STEINBERG,
+            KernelChoice::Fan => error_diffusion::FAN,
+            KernelChoice::ShiauFan => error_diffusion::SHIAU_FAN,
+            KernelChoice::ShiauFan2 => error_diffusion::SHIAU_FAN_2,
+            KernelChoice::AtkinsonWide => error_diffusion::ATKINSON_WIDE,
+            KernelChoice::Horizontal1D => error_diffusion::HORIZONTAL_1D,
+            KernelChoice::Vertical1D => error_diffusion::VERTICAL_1D,
         }
     }
 }
@@ -271,6 +342,35 @@ pub enum EditorNodeTemplate {
     Monitor,
     Field,
     ModMath,
+    Curve,
+    VideoFrameIn,
+    VideoFrameOut,
+    VideoFrameInB,
+    ContourLines,
+    Halftone,
+    ChromaticAberration,
+    Bloom,
+    ExtractChannel,
+    CombineChannels,
+    BuiltinPalette,
+    CmykHalftone,
+    RiemersmaDither,
+    FlowField,
+    AsciiDither,
+    GradientMap,
+    JpegGlitch,
+    LineContour,
+    Switch,
+    ToneCurve,
+    PolarCoords,
+    Kaleidoscope,
+    Twirl,
+    TemporalNoise,
+    Feedback,
+    Noise,
+    ColorRamp,
+    ApplyLut,
+    AudioReactive,
     PerspectiveSkew,
     SliceGlitch,
     BitCrush,
@@ -284,10 +384,55 @@ pub enum EditorNodeTemplate {
     Bars,
     ColorGrid,
     Mask,
+    Datamosh,
+    DatamoshTransition,
+    MotionSmear,
+    DatamoshBloom,
+    MotionTransfer,
+    ModMix,
+    SignalMod,
+    Transfer,
+    Lfo,
+    BeatPulse,
+    ImageStats,
+    TimeDisplace,
+    Vhs,
+    Group,
+    GroupInputA,
+    GroupInputB,
+    GroupOutput,
+    GroupKnob,
+    VideoFramePicker,
+    ShapeMask,
+    PaintMask,
+    PixelScript,
+    LiveInput,
+    Controller,
+    ScanJitter,
+    LineTaper,
+    ParticleScatter,
+    EdgeTraceLines,
+    ChromaticLineSplit,
+    Afterglow,
+    DepthFromImage,
+    SubjectIsolation,
+    GlowStreaks,
+    TextOverlay,
+    HalftoneLines,
+    DitherLab,
+    PaletteEditor,
+    ReactionDiffusion,
+    CellularAutomata,
+    ParticleFlow,
+    CoherentDiffusion,
+    MaskMerge,
+    KeyMask,
+    MaskMath,
+    ScopeLines,
 }
 
 impl EditorNodeTemplate {
-    pub const ALL: [EditorNodeTemplate; 76] = [
+    pub const ALL: [EditorNodeTemplate; 150] = [
         EditorNodeTemplate::ImageInput,
         EditorNodeTemplate::Grayscale,
         EditorNodeTemplate::BayerPattern,
@@ -351,6 +496,35 @@ impl EditorNodeTemplate {
         EditorNodeTemplate::Monitor,
         EditorNodeTemplate::Field,
         EditorNodeTemplate::ModMath,
+        EditorNodeTemplate::Curve,
+        EditorNodeTemplate::VideoFrameIn,
+        EditorNodeTemplate::VideoFrameOut,
+        EditorNodeTemplate::VideoFrameInB,
+        EditorNodeTemplate::ContourLines,
+        EditorNodeTemplate::Halftone,
+        EditorNodeTemplate::ChromaticAberration,
+        EditorNodeTemplate::Bloom,
+        EditorNodeTemplate::ExtractChannel,
+        EditorNodeTemplate::CombineChannels,
+        EditorNodeTemplate::BuiltinPalette,
+        EditorNodeTemplate::CmykHalftone,
+        EditorNodeTemplate::RiemersmaDither,
+        EditorNodeTemplate::FlowField,
+        EditorNodeTemplate::AsciiDither,
+        EditorNodeTemplate::GradientMap,
+        EditorNodeTemplate::JpegGlitch,
+        EditorNodeTemplate::LineContour,
+        EditorNodeTemplate::Switch,
+        EditorNodeTemplate::ToneCurve,
+        EditorNodeTemplate::PolarCoords,
+        EditorNodeTemplate::Kaleidoscope,
+        EditorNodeTemplate::Twirl,
+        EditorNodeTemplate::TemporalNoise,
+        EditorNodeTemplate::Feedback,
+        EditorNodeTemplate::Noise,
+        EditorNodeTemplate::ColorRamp,
+        EditorNodeTemplate::ApplyLut,
+        EditorNodeTemplate::AudioReactive,
         EditorNodeTemplate::PerspectiveSkew,
         EditorNodeTemplate::SliceGlitch,
         EditorNodeTemplate::BitCrush,
@@ -364,6 +538,51 @@ impl EditorNodeTemplate {
         EditorNodeTemplate::Bars,
         EditorNodeTemplate::ColorGrid,
         EditorNodeTemplate::Mask,
+        EditorNodeTemplate::Datamosh,
+        EditorNodeTemplate::DatamoshTransition,
+        EditorNodeTemplate::MotionSmear,
+        EditorNodeTemplate::DatamoshBloom,
+        EditorNodeTemplate::MotionTransfer,
+        EditorNodeTemplate::ModMix,
+        EditorNodeTemplate::SignalMod,
+        EditorNodeTemplate::Transfer,
+        EditorNodeTemplate::Lfo,
+        EditorNodeTemplate::BeatPulse,
+        EditorNodeTemplate::ImageStats,
+        EditorNodeTemplate::TimeDisplace,
+        EditorNodeTemplate::Vhs,
+        EditorNodeTemplate::Group,
+        EditorNodeTemplate::GroupInputA,
+        EditorNodeTemplate::GroupInputB,
+        EditorNodeTemplate::GroupOutput,
+        EditorNodeTemplate::GroupKnob,
+        EditorNodeTemplate::VideoFramePicker,
+        EditorNodeTemplate::ShapeMask,
+        EditorNodeTemplate::PaintMask,
+        EditorNodeTemplate::PixelScript,
+        EditorNodeTemplate::LiveInput,
+        EditorNodeTemplate::Controller,
+        EditorNodeTemplate::ScanJitter,
+        EditorNodeTemplate::LineTaper,
+        EditorNodeTemplate::ParticleScatter,
+        EditorNodeTemplate::EdgeTraceLines,
+        EditorNodeTemplate::ChromaticLineSplit,
+        EditorNodeTemplate::Afterglow,
+        EditorNodeTemplate::DepthFromImage,
+        EditorNodeTemplate::SubjectIsolation,
+        EditorNodeTemplate::GlowStreaks,
+        EditorNodeTemplate::TextOverlay,
+        EditorNodeTemplate::HalftoneLines,
+        EditorNodeTemplate::DitherLab,
+        EditorNodeTemplate::PaletteEditor,
+        EditorNodeTemplate::ReactionDiffusion,
+        EditorNodeTemplate::CellularAutomata,
+        EditorNodeTemplate::ParticleFlow,
+        EditorNodeTemplate::CoherentDiffusion,
+        EditorNodeTemplate::ScopeLines,
+        EditorNodeTemplate::MaskMerge,
+        EditorNodeTemplate::KeyMask,
+        EditorNodeTemplate::MaskMath,
     ];
 
     fn label(&self) -> &'static str {
@@ -434,6 +653,35 @@ impl EditorNodeTemplate {
             EditorNodeTemplate::Monitor => "Monitor",
             EditorNodeTemplate::Field => "Field",
             EditorNodeTemplate::ModMath => "Mod Math",
+            EditorNodeTemplate::Curve => "Curve",
+            EditorNodeTemplate::VideoFrameIn => "Video Frame In",
+            EditorNodeTemplate::VideoFrameOut => "Video Frame Out",
+            EditorNodeTemplate::VideoFrameInB => "Video Frame In B",
+            EditorNodeTemplate::ContourLines => "Contour Lines",
+            EditorNodeTemplate::Halftone => "Halftone",
+            EditorNodeTemplate::ChromaticAberration => "Chromatic Aberration",
+            EditorNodeTemplate::Bloom => "Bloom",
+            EditorNodeTemplate::ExtractChannel => "Extract Channel",
+            EditorNodeTemplate::CombineChannels => "Combine Channels",
+            EditorNodeTemplate::BuiltinPalette => "Built-in Palette",
+            EditorNodeTemplate::CmykHalftone => "CMYK Halftone",
+            EditorNodeTemplate::RiemersmaDither => "Riemersma Dither",
+            EditorNodeTemplate::FlowField => "Flow Field",
+            EditorNodeTemplate::AsciiDither => "ASCII Dither",
+            EditorNodeTemplate::GradientMap => "Gradient Map",
+            EditorNodeTemplate::JpegGlitch => "JPEG Glitch",
+            EditorNodeTemplate::LineContour => "Line Contour",
+            EditorNodeTemplate::Switch => "Switch (A/B)",
+            EditorNodeTemplate::ToneCurve => "Tone Curve",
+            EditorNodeTemplate::PolarCoords => "Polar Coordinates",
+            EditorNodeTemplate::Kaleidoscope => "Kaleidoscope",
+            EditorNodeTemplate::Twirl => "Twirl",
+            EditorNodeTemplate::TemporalNoise => "Temporal Noise",
+            EditorNodeTemplate::Feedback => "Feedback / Echo",
+            EditorNodeTemplate::Noise => "Noise",
+            EditorNodeTemplate::ColorRamp => "Color Ramp",
+            EditorNodeTemplate::ApplyLut => "Apply LUT",
+            EditorNodeTemplate::AudioReactive => "Audio Reactive",
             EditorNodeTemplate::PerspectiveSkew => "Perspective Skew",
             EditorNodeTemplate::SliceGlitch => "Slice Glitch",
             EditorNodeTemplate::BitCrush => "Bit Crush",
@@ -443,6 +691,51 @@ impl EditorNodeTemplate {
             EditorNodeTemplate::Levels => "Levels",
             EditorNodeTemplate::ThresholdHard => "Threshold (Hard)",
             EditorNodeTemplate::Emboss => "Emboss",
+            EditorNodeTemplate::Datamosh => "Datamosh",
+            EditorNodeTemplate::DatamoshTransition => "Datamosh Transition",
+            EditorNodeTemplate::MotionSmear => "Motion Smear",
+            EditorNodeTemplate::DatamoshBloom => "Datamosh Bloom",
+            EditorNodeTemplate::MotionTransfer => "Motion Transfer (Mosh A by B)",
+            EditorNodeTemplate::ModMix => "Modulated Mix",
+            EditorNodeTemplate::SignalMod => "Signal Mod (A x B)",
+            EditorNodeTemplate::Transfer => "Transfer (B onto A)",
+            EditorNodeTemplate::Lfo => "LFO",
+            EditorNodeTemplate::BeatPulse => "Beat Pulse",
+            EditorNodeTemplate::ImageStats => "Image Stats",
+            EditorNodeTemplate::TimeDisplace => "Time Displace (Slit-scan)",
+            EditorNodeTemplate::Vhs => "VHS / Tape",
+            EditorNodeTemplate::Group => "Group",
+            EditorNodeTemplate::GroupInputA => "Group Input A",
+            EditorNodeTemplate::GroupInputB => "Group Input B",
+            EditorNodeTemplate::GroupOutput => "Group Output",
+            EditorNodeTemplate::GroupKnob => "Group Knob",
+            EditorNodeTemplate::VideoFramePicker => "Video Frame Picker",
+            EditorNodeTemplate::ShapeMask => "Shape Mask",
+            EditorNodeTemplate::PaintMask => "Paint Mask",
+            EditorNodeTemplate::PixelScript => "Pixel Script",
+            EditorNodeTemplate::LiveInput => "Live Camera / Screen",
+            EditorNodeTemplate::Controller => "Controller (MIDI / OSC)",
+            EditorNodeTemplate::ScanJitter => "Scan Jitter",
+            EditorNodeTemplate::LineTaper => "Line Taper / Fade",
+            EditorNodeTemplate::ParticleScatter => "Particle Scatter",
+            EditorNodeTemplate::EdgeTraceLines => "Edge Trace Lines",
+            EditorNodeTemplate::ChromaticLineSplit => "Chromatic Line Split",
+            EditorNodeTemplate::Afterglow => "Afterglow (Phosphor)",
+            EditorNodeTemplate::DepthFromImage => "Depth from Image",
+            EditorNodeTemplate::SubjectIsolation => "Subject Isolation",
+            EditorNodeTemplate::GlowStreaks => "Glow Streaks",
+            EditorNodeTemplate::TextOverlay => "Text / HUD",
+            EditorNodeTemplate::HalftoneLines => "Halftone Lines (Engraving)",
+            EditorNodeTemplate::DitherLab => "Dither Lab",
+            EditorNodeTemplate::PaletteEditor => "Palette Editor",
+            EditorNodeTemplate::ReactionDiffusion => "Reaction-Diffusion",
+            EditorNodeTemplate::CellularAutomata => "Cellular Automata",
+            EditorNodeTemplate::ParticleFlow => "Particle Flow",
+            EditorNodeTemplate::CoherentDiffusion => "Coherent Diffusion",
+            EditorNodeTemplate::MaskMerge => "Mask Merge",
+            EditorNodeTemplate::KeyMask => "Key Mask (Luma / Colour)",
+            EditorNodeTemplate::MaskMath => "Mask Math",
+            EditorNodeTemplate::ScopeLines => "Scope Lines",
             EditorNodeTemplate::Convert => "Convert",
         }
     }
@@ -531,6 +824,35 @@ impl EditorNodeTemplate {
             EditorNodeTemplate::Monitor => "Splices into a Modulation line and shows its min/max values -- doesn't alter the signal.",
             EditorNodeTemplate::Field => "A location-based Modulation source: a linear, radial, or angular field whose value varies with position across the frame. No image input -- feed it straight into any modulation port to drive a parameter differently across the image.",
             EditorNodeTemplate::ModMath => "Combines two Modulation fields with a math op (add/subtract/multiply/divide/min/max/average/difference), then blends toward the first by mix. Leave an input unwired to use its constant instead -- so it also offsets/scales a single field, or turns a constant into a modulation line.",
+            EditorNodeTemplate::Curve => "A time-based keyframe curve: outputs a Modulation value that follows the shape you draw across the video's duration. Drag the points; drag the working-frame slider (or render) to advance time. Combine with a Field/Sensor via Mod Math for animated + spatially-varying effects.",
+            EditorNodeTemplate::VideoFrameIn => "The current video frame as an image source. While editing it's the frame you scrubbed to; during render it's each frame in turn. Use instead of Image Input when working on a video.",
+            EditorNodeTemplate::VideoFrameOut => "The video's output. Works exactly like Image Output for the live preview; when you Render Video, whatever feeds this node becomes each written frame.",
+            EditorNodeTemplate::VideoFrameInB => "A SECOND video source's current frame. Load a second clip with \"Load Video B\" in the Video panel. Use it to warp/drive frame A by frame B (e.g. feed it into a Displace map).",
+            EditorNodeTemplate::ContourLines => "Iso-luminance contour lines: quantizes brightness into bands and draws the boundaries as flowing lines (topographic look). Key node for the Dither Boy reference aesthetic.",
+            EditorNodeTemplate::Halftone => "Classic angled halftone screen: dots sized by local darkness, on a rotatable grid. The foundation of print/CMYK halftone looks.",
+            EditorNodeTemplate::ChromaticAberration => "Radial RGB lens fringing that intensifies toward the edges.",
+            EditorNodeTemplate::Bloom => "Glow: blurs the bright regions and screens them back in, so lit areas/dither dots bleed light.",
+            EditorNodeTemplate::ExtractChannel => "Splits a single component out as grayscale: Red, Green, Blue, Luma, Hue, Saturation, or Value.",
+            EditorNodeTemplate::CombineChannels => "Combines three grayscale sources into one image as R/G/B or H/S/V -- the inverse of Extract Channel.",
+            EditorNodeTemplate::BuiltinPalette => "Outputs a ready-made retro palette (Game Boy, CGA, PICO-8, CMYK, etc). Feed it into Palette Quantize or Palette Dither.",
+            EditorNodeTemplate::CmykHalftone => "Four-plane CMYK process halftone at the classic screen angles -- the full-color rosette print look.",
+            EditorNodeTemplate::RiemersmaDither => "Error diffusion along a Hilbert space-filling curve: organic, no directional artifacts.",
+            EditorNodeTemplate::FlowField => "Engraving/hatching look: short dark strokes drawn along the image's contours, denser where it's darker.",
+            EditorNodeTemplate::AsciiDither => "Replaces cells with characters from a light-to-dark ramp based on local brightness.",
+            EditorNodeTemplate::GradientMap => "Remaps luminance through a color ramp (the palette input) -- the clean way to duotone/tritone.",
+            EditorNodeTemplate::JpegGlitch => "Classic blocky, banded low-quality-JPEG compression (great after lowering brightness). Corruption + Shift add optional datamosh row-tearing on top (both off by default).",
+            EditorNodeTemplate::LineContour => "Straight lines (horizontal or vertical) deformed by brightness so they flow like iso-lines/topographic contours. Modulation scales the deform amount.",
+            EditorNodeTemplate::Switch => "Routes input A or B to the output with one toggle -- wire two alternative chains and A/B compare them instantly. (Every image node also has a Bypass checkbox to skip it in place.)",
+            EditorNodeTemplate::ToneCurve => "Remaps the image's brightness through an editable curve (RGB, luma, or a single channel). The staple contrast/level-shaping tool -- drag the points.",
+            EditorNodeTemplate::PolarCoords => "Wraps the image around a circle (or unwraps it): turns straight Stripes/Contour/Line patterns into radial/circular ones.",
+            EditorNodeTemplate::Kaleidoscope => "Folds the image into mirrored wedges around a center for radial symmetry.",
+            EditorNodeTemplate::Twirl => "Swirls the image around a center; the twist falls off to zero at the radius. Modulation scales the strength.",
+            EditorNodeTemplate::TemporalNoise => "Animated value-noise source that evolves over the video's duration (Dither Boy's temporal variation). Dither it, use as a Displace map, or overlay it.",
+            EditorNodeTemplate::Feedback => "Video feedback/echo: mixes each frame with a decayed copy of the previous output for motion trails. Advances per rendered frame; Reset clears the trail.",
+            EditorNodeTemplate::Noise => "Procedural noise source: Perlin (fBm), Ridged, Worley cells, or Worley edges. Set scale/octaves/seed; Speed animates it over a video. Dither it, use as a Displace map, or as a mask.",
+            EditorNodeTemplate::ColorRamp => "Multi-stop gradient map: each pixel's brightness picks a color along an editable ramp. Click the bar to add stops, drag the dots, select one to recolor.",
+            EditorNodeTemplate::ApplyLut => "Applies a color look-up table: a .cube file (1D or 3D, from Resolve/Photoshop/etc.) or a Hald CLUT image, with a mix slider. Make your own with Bake LUT in the Preview panel.",
+            EditorNodeTemplate::AudioReactive => "Turns a music/audio file into a Modulation signal that follows its loudness (overall, bass, mids or treble) over the timeline. Wire it into any modulation input; tick Soundtrack to put the audio in your exported video.",
             EditorNodeTemplate::PerspectiveSkew => "Single-parameter keystone perspective skew.",
             EditorNodeTemplate::SliceGlitch => "Randomly offsets horizontal bands (slice glitch look).",
             EditorNodeTemplate::BitCrush => "Bit-mask color depth reduction (harsh banding).",
@@ -540,6 +862,51 @@ impl EditorNodeTemplate {
             EditorNodeTemplate::Levels => "Black-point/white-point/gamma remap.",
             EditorNodeTemplate::ThresholdHard => "Hard luminance cutoff to black/white, no dithering.",
             EditorNodeTemplate::Emboss => "Directional edge-relief filter (carved-look).",
+            EditorNodeTemplate::Datamosh => "Classic datamosh (video): from the start frame on, the picture stops refreshing and the last image is dragged around by the clip's own motion vectors -- blocky codec-style melting. Residual adds back real detail; heal slowly recovers. Start frame sets where the mosh begins.",
+            EditorNodeTemplate::DatamoshTransition => "Datamosh into a chosen keyframe: at the start frame the picture becomes the 'keyframe' input (a still, or another clip), then that image is moved by the main input's motion -- the classic 'clip A melts into clip B's movement' transition.",
+            EditorNodeTemplate::MotionSmear => "Liquid datamosh: smooth interpolated motion vectors and soft sampling, so the held picture smears and flows instead of breaking into blocks.",
+            EditorNodeTemplate::DatamoshBloom => "Bloom datamosh: captures the first motion after the start frame and re-applies it every frame, so the image keeps swelling/streaming in that direction (the repeated P-frame effect).",
+            EditorNodeTemplate::MotionTransfer => "Motion measured on the 'motion' input (e.g. Video Frame In B) is applied to the main input's held frame -- one clip's movement smears another clip's picture.",
+            EditorNodeTemplate::ModMix => "Blend B onto A with a blend mode, where the amount varies per pixel: amount x mask brightness (optional image) x modulation (optional). Use another image as the mask to reveal B only in its bright areas.",
+            EditorNodeTemplate::SignalMod => "Synth-style modulation of image A by image B: ring mod, AM (B scales A's brightness), FM (B's brightness shifts where A is sampled), interference fringes, heterodyne beats, or bitwise XOR. Modulation scales the depth.",
+            EditorNodeTemplate::Transfer => "Moves one property of B onto A: overall colour mood, exact histogram, brightness, colour, or fine texture/detail.",
+            EditorNodeTemplate::Lfo => "Low-frequency oscillator: a Modulation value that cycles over time (sine, triangle, saw, square, stepped or smooth random) between min and max. Wire into any modulation port to animate it.",
+            EditorNodeTemplate::BeatPulse => "A Modulation pulse that jumps to 1 on each beat and decays: beats detected from an audio file (kick = Bass, snare = Mid, hats = Treble) or a steady BPM metronome.",
+            EditorNodeTemplate::ImageStats => "Measures the whole image -- brightness, saturation, a colour channel, contrast, edge amount, or how much it moved since the last frame -- as a Modulation value. Lets the footage drive other effects.",
+            EditorNodeTemplate::TimeDisplace => "Slit-scan / time displacement: each part of the frame shows a different moment from the last N frames (by rows, columns, radius, random blocks, or a map image's brightness). Builds up as you scrub or render.",
+            EditorNodeTemplate::Group => "A collapsed chain of nodes (select nodes, then Cmd/Ctrl+G or the Group button). Inputs A/B and the output are the wires that crossed the selection edge; the four knobs drive any Group Knob nodes inside. Ungroup to edit the inside.",
+            EditorNodeTemplate::GroupInputA => "Inside a group: the image wired into the group's 'in_a' port.",
+            EditorNodeTemplate::GroupInputB => "Inside a group: the image wired into the group's 'in_b' port.",
+            EditorNodeTemplate::GroupOutput => "Inside a group: whatever feeds this becomes the group's output.",
+            EditorNodeTemplate::ShapeMask => "A white-on-black mask: rectangle, ellipse, linear or radial gradient, with position, size, angle and soft edge. Wire into Mask / Modulated Mix to apply an effect to part of the frame; animate it with Animate settings (keyframes). The optional 'size' input matches another image's size.",
+            EditorNodeTemplate::PaintMask => "Paint a mask straight onto the preview: select this node, tick 'Paint on preview' and drag over the picture (Erase to remove). Brush strokes are saved with the project.",
+            EditorNodeTemplate::PixelScript => "Write your own effect: one expression each for the new red, green and blue, using r g b (0..1), l (brightness), x y (position 0..1), t (time 0..1) and + - * / % ^, sin cos abs min max pow clamp...",
+            EditorNodeTemplate::LiveInput => "A live webcam or screen as the image source (macOS, via ffmpeg). Pick the device; the preview updates continuously.",
+            EditorNodeTemplate::LineTaper => "Fades lines out toward dark areas of a guide picture and breaks them into sparse dots as they fade -- the soft-ended lines of the references. Wire the lines into 'image' and the original picture into 'guide'.",
+            EditorNodeTemplate::ParticleScatter => "Glowing particles scattered over the bright parts of the picture, twinkling and drifting over time. Combine with Composite (Add/Screen) on top of your lines.",
+            EditorNodeTemplate::EdgeTraceLines => "Rings that follow the shapes' outlines outward, like a topographic map, instead of straight horizontal/vertical lines.",
+            EditorNodeTemplate::ChromaticLineSplit => "Line contour drawn separately for red, green and blue, slightly offset from each other -- RGB-fringed neon lines.",
+            EditorNodeTemplate::Afterglow => "Phosphor persistence: bright parts leave a short fading trail from frame to frame, like a CRT or hologram. Advances when you play/scrub/render.",
+            EditorNodeTemplate::DepthFromImage => "A fake depth map (smooth large-scale shape + a little detail) from the picture. Feed it into Line Contour / Displace so lines bend around surfaces more like 3D.",
+            EditorNodeTemplate::SubjectIsolation => "A quick cut-out: keeps bright / detailed areas and blacks out the flat background, so subjects sit on black like the references. Output the mask to use it elsewhere.",
+            EditorNodeTemplate::GlowStreaks => "Anamorphic light streaks stretching sideways (or up/down) from the brightest points, tinted.",
+            EditorNodeTemplate::TextOverlay => "Retro pixel-font text / HUD readouts drawn over the picture, with optional typewriter reveal and blinking cursor. Type the text in the box (Enter for new lines).",
+            EditorNodeTemplate::DitherLab => "30 threshold-pattern dithers in one node (noise, Bayer 2-16, arithmetic, halftone dots, lines, crosshatch, rings, spirals, bricks...), with multi-level tones, per-channel colour, pattern size and angle. Step through them with < >.",
+            EditorNodeTemplate::ReactionDiffusion => "Gray-Scott reaction-diffusion seeded by the picture: organic coral/fingerprint patterns grow out of the image and keep growing while you play.",
+            EditorNodeTemplate::CellularAutomata => "Game-of-Life style cells seeded by the picture (Life, HighLife, Seeds, Day & Night), evolving every frame; 'reseed' keeps the picture recognisable.",
+            EditorNodeTemplate::ParticleFlow => "Particles stream along the picture's contours (or toward brightness) leaving fading trails -- a real flowing particle field.",
+            EditorNodeTemplate::MaskMerge => "Combine two chains by a mask: 'inside' shows where the mask is white, 'outside' where it is black. Leave mask empty and wire the original picture to 'source' for an automatic cut-out. Feather, grow/shrink, invert, amount; 'view' shows the mask or each layer. Tip: every effect node also has its own 'effect mask' input.",
+            EditorNodeTemplate::KeyMask => "Makes a mask from a range of brightness, hue, saturation or one colour channel (luma key / colour key). Wire it into any node's 'effect mask' input, Mask Merge or Mask Math.",
+            EditorNodeTemplate::MaskMath => "Combine and refine masks: add, intersect, subtract, difference or multiply mask A with mask B, then tighten (black / white point), grow / shrink, feather and invert.",
+            EditorNodeTemplate::CoherentDiffusion => "Error diffusion with memory between frames: positive memory keeps dots still (calm video dither), negative makes them crawl and boil on purpose.",
+            EditorNodeTemplate::ScopeLines => "Oscilloscope traces across the frame, bent by the picture and/or sine waves. Animate 'amplitude' from Audio Reactive or Beat Pulse for audio-to-image.",
+            EditorNodeTemplate::PaletteEditor => "Make and edit a palette: grab the colours of the picture (source palette), load a preset or a .hex/.gpl file, edit each swatch, lock the ones you like and shuffle the rest, set colour depth. Wire it into Palette Dither / Palette Quantize / Gradient Map.",
+            EditorNodeTemplate::HalftoneLines => "Engraving-style halftone: parallel lines whose thickness follows the darkness of the picture, at any angle, optionally wavy.",
+            EditorNodeTemplate::ScanJitter => "Per-line noise, like an unstable hologram or CRT: cuts the frame into horizontal bands that each shift sideways and dim by a random amount, changing every frame (or every N frames with Hold). Set Band to your scan-line spacing so each line jitters as a unit.",
+            EditorNodeTemplate::Controller => "A Modulation value from a MIDI controller (CC, notes, pitch bend) or OSC (UDP port 9000). Press Learn, then move a knob/fader.",
+            EditorNodeTemplate::VideoFramePicker => "Outputs one chosen frame of the video (or Video B): a fixed frame number (freeze-frame, a keyframe for Datamosh Transition), or an offset from the current frame (e.g. -10 = ten frames ago, for echoes/delays).",
+            EditorNodeTemplate::GroupKnob => "A Modulation value set by one of the enclosing group's four knobs (outside a group, by its own slider). Wire it into modulation ports inside a group to expose those settings on the group node.",
+            EditorNodeTemplate::Vhs => "VHS tape emulation: chroma bleed, tracking-error bands, line wobble, head-switch noise at the bottom, snow and streaks, and faded colour. Animates over time.",
             EditorNodeTemplate::Convert => "Converts between any two wire types -- pick From/To from dropdowns.",
         }
     }
@@ -559,10 +926,10 @@ impl EditorNodeTemplate {
             EditorNodeTemplate::RandomThreshold => (&["image"], &["image"]),
             EditorNodeTemplate::ModulatedDiffuse => (&["image", "mod_line", "mod_warp"], &["image"]),
             EditorNodeTemplate::Invert => (&["image"], &["image"]),
-            EditorNodeTemplate::Downscale => (&["image"], &["image"]),
-            EditorNodeTemplate::UpscaleNearest => (&["image"], &["image"]),
+            EditorNodeTemplate::Downscale => (&["image", "mod_factor"], &["image"]),
+            EditorNodeTemplate::UpscaleNearest => (&["image", "mod_factor"], &["image"]),
             EditorNodeTemplate::Blend => (&["a", "b", "mix_input"], &["image"]),
-            EditorNodeTemplate::Quantize => (&["image"], &["image"]),
+            EditorNodeTemplate::Quantize => (&["image", "mod_levels"], &["image"]),
             EditorNodeTemplate::ClusteredDotPattern => (&[], &["pattern"]),
             EditorNodeTemplate::MathExpr => (&["image"], &["image"]),
             EditorNodeTemplate::SolidColor => (&[], &["color"]),
@@ -572,12 +939,12 @@ impl EditorNodeTemplate {
             EditorNodeTemplate::Mask => (&["a", "b", "mask"], &["image"]),
             EditorNodeTemplate::ChannelShift => (&["image"], &["image"]),
             EditorNodeTemplate::PixelSort => (&["image"], &["image"]),
-            EditorNodeTemplate::BlockDisplace => (&["image"], &["image"]),
+            EditorNodeTemplate::BlockDisplace => (&["image", "mod_offset"], &["image"]),
             EditorNodeTemplate::NoiseOverlay => (&["image", "modulation"], &["image"]),
             EditorNodeTemplate::ImageOutput => (&["image"], &[]),
             EditorNodeTemplate::Split => (&["image"], &["out_a", "out_b"]),
             EditorNodeTemplate::Composite => (&["a", "b"], &["image"]),
-            EditorNodeTemplate::Blur => (&["image"], &["image"]),
+            EditorNodeTemplate::Blur => (&["image", "mod_radius"], &["image"]),
             EditorNodeTemplate::Sharpen => (&["image", "mod_amount"], &["image"]),
             EditorNodeTemplate::EdgeDetect => (&["image"], &["image"]),
             EditorNodeTemplate::BrightnessContrast => (&["image", "mod_brightness", "mod_contrast"], &["image"]),
@@ -598,7 +965,7 @@ impl EditorNodeTemplate {
             EditorNodeTemplate::Number => (&[], &["value"]),
             EditorNodeTemplate::ColorToScalar => (&["color"], &["value"]),
             EditorNodeTemplate::ScalarToColor => (&["value"], &["color"]),
-            EditorNodeTemplate::DisplaceImage => (&["image", "map"], &["image"]),
+            EditorNodeTemplate::DisplaceImage => (&["image", "map", "mod_strength"], &["image"]),
             EditorNodeTemplate::DisplacePattern => (&["pattern", "map"], &["pattern"]),
             EditorNodeTemplate::ColorDither => (&["image"], &["image"]),
             EditorNodeTemplate::PaletteExtract => (&["image"], &["palette"]),
@@ -611,8 +978,8 @@ impl EditorNodeTemplate {
                 &["image", "mod_shadows", "mod_midtones", "mod_highlights"],
                 &["image"],
             ),
-            EditorNodeTemplate::Mosaic => (&["image"], &["image"]),
-            EditorNodeTemplate::Kuwahara => (&["image"], &["image"]),
+            EditorNodeTemplate::Mosaic => (&["image", "mod_cell"], &["image"]),
+            EditorNodeTemplate::Kuwahara => (&["image", "mod_radius"], &["image"]),
             EditorNodeTemplate::PinchBulge => (&["image", "modulation"], &["image"]),
             EditorNodeTemplate::Ripple => (&["image", "modulation"], &["image"]),
             EditorNodeTemplate::Sensor => (&["image"], &["modulation", "image"]),
@@ -620,20 +987,167 @@ impl EditorNodeTemplate {
             EditorNodeTemplate::Monitor => (&["modulation"], &["modulation"]),
             EditorNodeTemplate::Field => (&[], &["modulation"]),
             EditorNodeTemplate::ModMath => (&["a", "b"], &["modulation"]),
-            EditorNodeTemplate::PerspectiveSkew => (&["image"], &["image"]),
-            EditorNodeTemplate::SliceGlitch => (&["image"], &["image"]),
+            EditorNodeTemplate::Curve => (&[], &["modulation"]),
+            EditorNodeTemplate::VideoFrameIn => (&[], &["image"]),
+            EditorNodeTemplate::VideoFrameOut => (&["image"], &[]),
+            EditorNodeTemplate::VideoFrameInB => (&[], &["image"]),
+            EditorNodeTemplate::ContourLines => (&["image"], &["image"]),
+            EditorNodeTemplate::Halftone => (&["image"], &["image"]),
+            EditorNodeTemplate::ChromaticAberration => (&["image"], &["image"]),
+            EditorNodeTemplate::Bloom => (&["image"], &["image"]),
+            EditorNodeTemplate::ExtractChannel => (&["image"], &["image"]),
+            EditorNodeTemplate::CombineChannels => (&["a", "b", "c"], &["image"]),
+            EditorNodeTemplate::BuiltinPalette => (&[], &["palette"]),
+            EditorNodeTemplate::CmykHalftone => (&["image"], &["image"]),
+            EditorNodeTemplate::RiemersmaDither => (&["image"], &["image"]),
+            EditorNodeTemplate::FlowField => (&["image"], &["image"]),
+            EditorNodeTemplate::AsciiDither => (&["image"], &["image"]),
+            EditorNodeTemplate::GradientMap => (&["image", "palette"], &["image"]),
+            EditorNodeTemplate::JpegGlitch => (&["image"], &["image"]),
+            EditorNodeTemplate::LineContour => (&["image", "modulation"], &["image"]),
+            EditorNodeTemplate::Switch => (&["a", "b"], &["image"]),
+            EditorNodeTemplate::ToneCurve => (&["image"], &["image"]),
+            EditorNodeTemplate::PolarCoords => (&["image"], &["image"]),
+            EditorNodeTemplate::Kaleidoscope => (&["image"], &["image"]),
+            EditorNodeTemplate::Twirl => (&["image", "modulation"], &["image"]),
+            EditorNodeTemplate::TemporalNoise => (&[], &["image"]),
+            EditorNodeTemplate::Feedback => (&["image"], &["image"]),
+            EditorNodeTemplate::Noise => (&[], &["image"]),
+            EditorNodeTemplate::ColorRamp => (&["image"], &["image"]),
+            EditorNodeTemplate::ApplyLut => (&["image"], &["image"]),
+            EditorNodeTemplate::AudioReactive => (&[], &["modulation"]),
+            EditorNodeTemplate::PerspectiveSkew => (&["image", "mod_skew"], &["image"]),
+            EditorNodeTemplate::SliceGlitch => (&["image", "mod_offset"], &["image"]),
             EditorNodeTemplate::BitCrush => (&["image", "mod_bits"], &["image"]),
-            EditorNodeTemplate::VoronoiCells => (&["image"], &["image"]),
+            EditorNodeTemplate::VoronoiCells => (&["image", "mod_cells"], &["image"]),
             EditorNodeTemplate::Crop => (&["image"], &["image"]),
-            EditorNodeTemplate::Tile => (&["image"], &["image"]),
+            EditorNodeTemplate::Tile => (&["image", "mod_repeat"], &["image"]),
             EditorNodeTemplate::Levels => (&["image", "mod_black", "mod_white", "mod_gamma"], &["image"]),
             EditorNodeTemplate::ThresholdHard => (&["image", "modulation"], &["image"]),
             EditorNodeTemplate::Emboss => (&["image", "mod_strength"], &["image"]),
+            EditorNodeTemplate::Datamosh | EditorNodeTemplate::MotionSmear | EditorNodeTemplate::DatamoshBloom => (&["image", "keyframe", "trigger"], &["image"]),
+            EditorNodeTemplate::DatamoshTransition => (&["image", "keyframe", "trigger"], &["image"]),
+            EditorNodeTemplate::MotionTransfer => (&["image", "motion", "keyframe", "trigger"], &["image"]),
+            EditorNodeTemplate::ModMix => (&["a", "b", "mask", "modulation"], &["image"]),
+            EditorNodeTemplate::SignalMod => (&["a", "b", "modulation"], &["image"]),
+            EditorNodeTemplate::Transfer => (&["a", "b"], &["image"]),
+            EditorNodeTemplate::Lfo | EditorNodeTemplate::BeatPulse => (&[], &["modulation"]),
+            EditorNodeTemplate::ImageStats => (&["image"], &["modulation"]),
+            EditorNodeTemplate::TimeDisplace => (&["image", "map"], &["image"]),
+            EditorNodeTemplate::Vhs => (&["image"], &["image"]),
+            EditorNodeTemplate::Group => (&["in_a", "in_b"], &["image"]),
+            EditorNodeTemplate::GroupInputA | EditorNodeTemplate::GroupInputB => (&[], &["image"]),
+            EditorNodeTemplate::GroupOutput => (&["image"], &[]),
+            EditorNodeTemplate::GroupKnob => (&[], &["modulation"]),
+            EditorNodeTemplate::VideoFramePicker => (&[], &["image"]),
+            EditorNodeTemplate::ShapeMask | EditorNodeTemplate::PaintMask => (&["size"], &["image"]),
+            EditorNodeTemplate::PixelScript => (&["image"], &["image"]),
+            EditorNodeTemplate::LiveInput => (&[], &["image"]),
+            EditorNodeTemplate::Controller => (&[], &["modulation"]),
+            EditorNodeTemplate::ScanJitter => (&["image"], &["image"]),
+            EditorNodeTemplate::LineTaper => (&["image", "guide"], &["image"]),
+            EditorNodeTemplate::PaletteEditor => (&["image"], &["palette"]),
+            EditorNodeTemplate::ParticleScatter | EditorNodeTemplate::EdgeTraceLines | EditorNodeTemplate::ChromaticLineSplit | EditorNodeTemplate::Afterglow | EditorNodeTemplate::DepthFromImage | EditorNodeTemplate::SubjectIsolation | EditorNodeTemplate::GlowStreaks | EditorNodeTemplate::TextOverlay | EditorNodeTemplate::HalftoneLines
+            | EditorNodeTemplate::DitherLab
+            | EditorNodeTemplate::ReactionDiffusion
+            | EditorNodeTemplate::CellularAutomata
+            | EditorNodeTemplate::ParticleFlow
+            | EditorNodeTemplate::CoherentDiffusion
+            | EditorNodeTemplate::ScopeLines => (&["image"], &["image"]),
+            EditorNodeTemplate::MaskMerge => (&["inside", "outside", "mask", "source"], &["image"]),
+            EditorNodeTemplate::KeyMask => (&["image"], &["image"]),
+            EditorNodeTemplate::MaskMath => (&["a", "b"], &["image"]),
             // Port names stay fixed ("input"/"output") even though their
             // *types* are chosen at runtime via dropdowns -- see
             // `retype_input_port`/`retype_output_port`.
             EditorNodeTemplate::Convert => (&["input"], &["output"]),
         }
+    }
+
+    /// A node can be "bypassed" (passthrough its first input) only if it
+    /// actually transforms an image: it has at least one input and its
+    /// first output is an image. Sources (no input), pure generators, and
+    /// the final Image Output are excluded -- bypassing them is
+    /// meaningless. Switch is excluded too (it's already a selector).
+    fn is_bypassable(&self) -> bool {
+        if matches!(self, EditorNodeTemplate::Switch) {
+            return false;
+        }
+        let (inputs, outputs) = self.ports();
+        !inputs.is_empty() && outputs.first() == Some(&"image")
+    }
+
+    /// The Fx effect behind the generic Fx node templates.
+    fn fx_kind(&self) -> Option<dither_core::dither::fx::FxKind> {
+        use dither_core::dither::fx::FxKind as K;
+        Some(match self {
+            EditorNodeTemplate::LineTaper => K::LineTaper,
+            EditorNodeTemplate::ParticleScatter => K::ParticleScatter,
+            EditorNodeTemplate::EdgeTraceLines => K::EdgeTraceLines,
+            EditorNodeTemplate::ChromaticLineSplit => K::ChromaticLineSplit,
+            EditorNodeTemplate::Afterglow => K::Afterglow,
+            EditorNodeTemplate::DepthFromImage => K::DepthFromImage,
+            EditorNodeTemplate::SubjectIsolation => K::SubjectIsolation,
+            EditorNodeTemplate::GlowStreaks => K::GlowStreaks,
+            EditorNodeTemplate::TextOverlay => K::TextOverlay,
+            EditorNodeTemplate::HalftoneLines => K::HalftoneLines,
+            EditorNodeTemplate::DitherLab => K::DitherLab,
+            EditorNodeTemplate::ReactionDiffusion => K::ReactionDiffusion,
+            EditorNodeTemplate::CellularAutomata => K::CellularAutomata,
+            EditorNodeTemplate::ParticleFlow => K::ParticleFlow,
+            EditorNodeTemplate::CoherentDiffusion => K::CoherentDiffusion,
+            EditorNodeTemplate::MaskMerge => K::MaskMerge,
+            EditorNodeTemplate::KeyMask => K::KeyMask,
+            EditorNodeTemplate::MaskMath => K::MaskMath,
+            EditorNodeTemplate::ScopeLines => K::ScopeLines,
+            _ => return None,
+        })
+    }
+
+    /// The datamosh variant for the five datamosh templates.
+    fn mosh_variant(&self) -> Option<dither_core::dither::crossmod::MoshVariant> {
+        use dither_core::dither::crossmod::MoshVariant as V;
+        match self {
+            EditorNodeTemplate::Datamosh => Some(V::Classic),
+            EditorNodeTemplate::DatamoshTransition => Some(V::Transition),
+            EditorNodeTemplate::MotionSmear => Some(V::Smear),
+            EditorNodeTemplate::DatamoshBloom => Some(V::Bloom),
+            EditorNodeTemplate::MotionTransfer => Some(V::Transfer),
+            _ => None,
+        }
+    }
+
+    /// The port a bypassed node forwards -- its first input port name.
+    /// Superseded nodes: still load and work in old projects, but hidden
+    /// from the library, node finder and add menu so there's one obvious
+    /// choice. Temporal Noise -> Noise (Speed); Random Threshold -> Dither
+    /// Lab (White noise); Mask -> Mask Merge / any node's effect mask.
+    fn is_legacy(&self) -> bool {
+        matches!(self, EditorNodeTemplate::TemporalNoise | EditorNodeTemplate::RandomThreshold | EditorNodeTemplate::Mask)
+    }
+
+    /// Templates offered in the library / finder / add menu.
+    fn listed() -> impl Iterator<Item = EditorNodeTemplate> {
+        EditorNodeTemplate::ALL.into_iter().filter(|t| !t.is_legacy())
+    }
+
+    /// Effect nodes get an extra "effect mask" input that limits where the
+    /// effect shows (see `wrap_effect_mask`). Mask tools and containers don't.
+    fn has_effect_mask(&self) -> bool {
+        self.is_bypassable()
+            && !matches!(
+                self,
+                EditorNodeTemplate::Mask
+                    | EditorNodeTemplate::MaskMerge
+                    | EditorNodeTemplate::MaskMath
+                    | EditorNodeTemplate::ModMix
+                    | EditorNodeTemplate::Group
+                    | EditorNodeTemplate::GroupOutput
+            )
+    }
+
+    fn primary_input_port(&self) -> &'static str {
+        self.ports().0.first().copied().unwrap_or("image")
     }
 
     /// Which Node Library section this template is filed under. Used only
@@ -706,8 +1220,52 @@ impl EditorNodeTemplate {
             | T::SliceGlitch
             | T::BitCrush
             | T::Scanlines => C::Glitch,
-            T::Sensor | T::SensorAdjust | T::Monitor | T::Field | T::ModMath => C::Modulation,
-            T::Blend | T::Composite | T::Mask | T::Split | T::MathExpr => C::Combine,
+            T::Sensor | T::SensorAdjust | T::Monitor | T::Field | T::ModMath | T::Curve | T::AudioReactive => C::Modulation,
+            T::VideoFrameIn | T::VideoFrameInB => C::Sources,
+            T::VideoFrameOut => C::Output,
+            T::ContourLines | T::Halftone => C::Dither,
+            T::ChromaticAberration => C::Glitch,
+            T::Bloom => C::Stylize,
+            T::ExtractChannel | T::CombineChannels => C::ColorTone,
+            T::CmykHalftone | T::RiemersmaDither | T::FlowField | T::AsciiDither | T::JpegGlitch | T::LineContour => C::Dither,
+            T::GradientMap => C::ColorTone,
+            T::BuiltinPalette => C::Palette,
+            T::Blend | T::Composite | T::Split | T::MathExpr | T::Switch => C::Combine,
+            T::Mask => C::Masks,
+            T::ToneCurve | T::ColorRamp | T::ApplyLut => C::ColorTone,
+            T::PolarCoords | T::Kaleidoscope | T::Twirl => C::Distort,
+            T::TemporalNoise | T::Noise => C::Sources,
+            T::Feedback => C::Glitch,
+            T::Datamosh | T::DatamoshTransition | T::MotionSmear | T::DatamoshBloom | T::MotionTransfer => C::Glitch,
+            T::ModMix | T::SignalMod | T::Transfer => C::Combine,
+            T::Lfo | T::BeatPulse | T::ImageStats => C::Modulation,
+            T::TimeDisplace | T::Vhs => C::Glitch,
+            T::Group | T::GroupInputA | T::GroupInputB | T::GroupOutput => C::Utility,
+            T::GroupKnob => C::Modulation,
+            T::VideoFramePicker => C::Sources,
+            T::ShapeMask | T::PaintMask => C::Masks,
+            T::LiveInput => C::Sources,
+            T::PixelScript => C::ColorTone,
+            T::Controller => C::Modulation,
+            T::ScanJitter => C::Glitch,
+            T::LineTaper => C::Stylize,
+            T::ParticleScatter => C::Stylize,
+            T::EdgeTraceLines => C::Stylize,
+            T::ChromaticLineSplit => C::Stylize,
+            T::Afterglow => C::Glitch,
+            T::DepthFromImage => C::Utility,
+            T::SubjectIsolation => C::Masks,
+            T::GlowStreaks => C::Stylize,
+            T::TextOverlay => C::Utility,
+            T::HalftoneLines => C::Dither,
+            T::DitherLab => C::Dither,
+            T::PaletteEditor => C::Palette,
+            T::ReactionDiffusion => C::Patterns,
+            T::CellularAutomata => C::Patterns,
+            T::ParticleFlow => C::Stylize,
+            T::CoherentDiffusion => C::Dither,
+            T::MaskMerge | T::KeyMask | T::MaskMath => C::Masks,
+            T::ScopeLines => C::Stylize,
             T::Convert => C::Utility,
         }
     }
@@ -740,6 +1298,20 @@ impl EditorNodeTemplate {
             EditorNodeTemplate::DomainWarp => &["mod_amount"],
             EditorNodeTemplate::ColorGrid => &["mod_mix", "mod_opacity"],
             EditorNodeTemplate::ModulatedDiffuse => &["mod_line", "mod_warp"],
+            // Per-time (scalar) modulation on geometric params -- driven
+            // by a Curve for keyframing over the video (16g).
+            EditorNodeTemplate::Blur => &["mod_radius"],
+            EditorNodeTemplate::Mosaic => &["mod_cell"],
+            EditorNodeTemplate::PerspectiveSkew => &["mod_skew"],
+            EditorNodeTemplate::Quantize => &["mod_levels"],
+            EditorNodeTemplate::Kuwahara => &["mod_radius"],
+            EditorNodeTemplate::Downscale => &["mod_factor"],
+            EditorNodeTemplate::UpscaleNearest => &["mod_factor"],
+            EditorNodeTemplate::BlockDisplace => &["mod_offset"],
+            EditorNodeTemplate::SliceGlitch => &["mod_offset"],
+            EditorNodeTemplate::VoronoiCells => &["mod_cells"],
+            EditorNodeTemplate::Tile => &["mod_repeat"],
+            EditorNodeTemplate::DisplaceImage => &["mod_strength"],
             _ => &[],
         }
     }
@@ -762,13 +1334,14 @@ pub enum NodeCategory {
     Glitch,
     Modulation,
     Combine,
+    Masks,
     Utility,
     Output,
 }
 
 impl NodeCategory {
     /// Display order in the Node Library panel.
-    pub const ALL: [NodeCategory; 12] = [
+    pub const ALL: [NodeCategory; 13] = [
         NodeCategory::Sources,
         NodeCategory::Patterns,
         NodeCategory::Dither,
@@ -779,6 +1352,7 @@ impl NodeCategory {
         NodeCategory::Glitch,
         NodeCategory::Modulation,
         NodeCategory::Combine,
+        NodeCategory::Masks,
         NodeCategory::Utility,
         NodeCategory::Output,
     ];
@@ -795,15 +1369,39 @@ impl NodeCategory {
             NodeCategory::Glitch => "Glitch",
             NodeCategory::Modulation => "Modulation",
             NodeCategory::Combine => "Combine",
+            NodeCategory::Masks => "Masks",
             NodeCategory::Utility => "Utility",
             NodeCategory::Output => "Output",
         }
     }
 }
 
+/// A node's runtime-only data that isn't part of a saved project: loaded
+/// image + its path, GIF frames + current frame, feedback trail.
+type RuntimeData = (Option<Buffer>, Option<PathBuf>, Option<Vec<(Buffer, u16)>>, usize, Option<dgraph::ImageRef>);
+
+static NEXT_NODE_UID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// A fresh node uid (see `EditorNodeData::uid`).
+fn next_node_uid() -> u64 {
+    NEXT_NODE_UID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Make sure freshly allocated uids never collide with `uid`, one that
+/// came from a loaded project/snapshot.
+fn reserve_node_uid(uid: u64) {
+    NEXT_NODE_UID.fetch_max(uid + 1, std::sync::atomic::Ordering::Relaxed);
+}
+
 #[derive(Clone, Debug)]
 pub struct EditorNodeData {
     pub template: EditorNodeTemplate,
+    /// Stable per-node identity (unique for the session, saved in
+    /// projects). Lets undo/redo/delete rebuild the graph from a snapshot
+    /// and still hand each node back its runtime-only data -- loaded
+    /// images, GIF frames, feedback trails -- without reloading or
+    /// copying them.
+    pub uid: u64,
     /// ImageInput only: the loaded source image.
     pub image: Option<Buffer>,
     /// ImageInput only: path, kept just to display the file name.
@@ -1036,12 +1634,258 @@ pub struct EditorNodeData {
     /// toggles this, actually adding/removing the ports. Ignored by every
     /// other node kind (`modulation_ports()` is empty for them).
     pub show_modulation: bool,
+    /// Curve node only: keyframe control points `(time, value)`, each in
+    /// `[0, 1]`, kept sorted by time. Defaults to a straight 0->1 ramp.
+    pub curve_points: Vec<(f32, f32)>,
+    /// ContourLines only.
+    pub contour_bands: u32,
+    pub contour_thickness: u32,
+    pub contour_invert: bool,
+    /// Halftone only (angle reuses nothing; dedicated).
+    pub halftone_cell: u32,
+    pub halftone_angle: f32,
+    pub halftone_invert: bool,
+    /// ChromaticAberration only.
+    pub chroma_amount: f32,
+    /// Bloom only (radius reuses `blur_radius`).
+    pub bloom_threshold: f32,
+    pub bloom_intensity: f32,
+    /// ExtractChannel only.
+    pub channel_kind: dither_core::dither::effects::ChannelKind,
+    /// CombineChannels only.
+    pub join_mode: dither_core::dither::effects::JoinMode,
+    /// BuiltinPalette only.
+    pub palette_preset: dither_core::dither::palette::PalettePreset,
+    /// CmykHalftone only.
+    pub cmyk_cell: u32,
+    /// ErrorDiffusion only: serpentine (boustrophedon) scanning.
+    pub error_serpentine: bool,
+    /// FlowField only.
+    pub flow_spacing: u32,
+    pub flow_length: f32,
+    pub flow_invert: bool,
+    /// AsciiDither only.
+    pub ascii_cell: u32,
+    pub ascii_invert: bool,
+    /// JpegGlitch only.
+    pub jpeg_quality: f32,
+    pub jpeg_block_shift: u32,
+    pub jpeg_corruption: f32,
+    pub jpeg_seed: u32,
+    /// LineContour only.
+    pub line_spacing: u32,
+    pub line_thickness: u32,
+    pub line_amount: f32,
+    pub line_vertical: bool,
+    pub line_invert: bool,
+    pub line_dot_spacing: u32,
+    /// Line Contour per-line wobble: px, bump length px, speed, spikiness, seed.
+    pub line_noise_amount: f32,
+    pub line_noise_length: f32,
+    pub line_noise_speed: f32,
+    pub line_noise_spike: f32,
+    pub line_noise_seed: u32,
+    /// Any bypassable node: when true, this node passes its input through
+    /// unchanged (see `is_bypassable` / the build bridge).
+    pub bypassed: bool,
+    /// Effect mask (any effect node): when a mask is wired into the node's
+    /// "effect mask" input, the effect only shows where the mask is white.
+    pub effect_mask_invert: bool,
+    pub effect_mask_feather: f32,
+    pub effect_mask_amount: f32,
+    /// Switch node: false = pass input A, true = pass input B.
+    pub switch_use_b: bool,
+    /// ToneCurve node: control points + which channel(s) to remap.
+    pub tone_curve_points: Vec<(f32, f32)>,
+    pub tone_channel: dither_core::dither::effects::ToneChannel,
+    /// Halftone node: mark shape.
+    pub halftone_shape: dither_core::dither::effects::HalftoneShape,
+    /// Shared warp center (PolarCoords / Kaleidoscope / Twirl).
+    pub warp_cx: f32,
+    pub warp_cy: f32,
+    /// PolarCoords: true = rect->polar, false = polar->rect.
+    pub polar_to_polar: bool,
+    /// Kaleidoscope.
+    pub kaleido_segments: u32,
+    pub kaleido_angle: f32,
+    /// Twirl.
+    pub twirl_strength: f32,
+    pub twirl_radius: f32,
+    /// TemporalNoise (reuses `gen_width`/`gen_height` for size).
+    pub temporal_scale: u32,
+    pub temporal_seed: u32,
+    pub temporal_speed: f32,
+    /// Feedback node: decay + mix mode, plus the (non-serialized) previous
+    /// frame it echoes.
+    pub feedback_decay: f32,
+    pub feedback_mode: dither_core::dither::effects::FeedbackMode,
+    pub feedback_prev: Option<dgraph::ImageRef>,
+    /// Datamosh family: settings plus non-serialized state (previous
+    /// motion-source frame, held output, bloom pair, compute capture).
+    pub mosh_block: u32,
+    pub mosh_search: u32,
+    pub mosh_amplify: f32,
+    pub mosh_residual: f32,
+    pub mosh_heal: f32,
+    pub mosh_start: u32,
+    pub mosh_refresh: u32,
+    pub mosh_prev: Option<Buffer>,
+    pub mosh_held: Option<Buffer>,
+    pub mosh_pair: Option<(Buffer, Buffer)>,
+    pub mosh_capture: std::sync::Arc<std::sync::Mutex<dgraph::MoshCapture>>,
+    /// Modulated Mix.
+    pub modmix_mode: dither_core::dither::crossmod::MixMode,
+    pub modmix_amount: f32,
+    pub modmix_invert: bool,
+    /// Signal Mod.
+    pub sig_op: dither_core::dither::crossmod::SignalOp,
+    pub sig_depth: f32,
+    pub sig_freq: f32,
+    pub sig_angle: f32,
+    /// Transfer.
+    pub xfer_mode: dither_core::dither::crossmod::TransferMode,
+    pub xfer_amount: f32,
+    pub xfer_radius: u32,
+    /// LFO.
+    pub lfo_shape: dither_core::dither::signals::LfoShape,
+    pub lfo_rate: f32,
+    pub lfo_phase: f32,
+    pub lfo_duty: f32,
+    pub lfo_min: f32,
+    pub lfo_max: f32,
+    pub lfo_seed: u32,
+    /// Beat Pulse (audio itself reuses `audio_path`/`audio_env`/`audio_band`).
+    pub beat_sensitivity: f32,
+    pub beat_min_gap: f32,
+    pub beat_use_bpm: bool,
+    pub beat_bpm: f32,
+    pub beat_attack: f32,
+    pub beat_decay: f32,
+    /// Image Stats (Motion reuses `mosh_prev`/`mosh_capture`).
+    pub stats_kind: dither_core::dither::signals::StatKind,
+    pub stats_gain: f32,
+    pub stats_invert: bool,
+    /// Time Displace; `slit_history` is runtime (previous frames, newest first).
+    pub slit_mode: dither_core::dither::tape::SlitMode,
+    pub slit_depth: u32,
+    pub slit_block: u32,
+    pub slit_smooth: bool,
+    pub slit_history: Vec<std::sync::Arc<Buffer>>,
+    /// VHS.
+    pub vhs_bleed: f32,
+    pub vhs_tracking: f32,
+    pub vhs_noise: f32,
+    pub vhs_wobble: f32,
+    pub vhs_fade: f32,
+    pub vhs_seed: u32,
+    /// Image To Pattern: rank-equalize thresholds.
+    pub pattern_equalize: bool,
+    /// Group: the collapsed sub-graph, display name and four knobs.
+    pub group_project: Option<std::sync::Arc<ProjectFile>>,
+    pub group_name: String,
+    pub group_knobs: [f32; 4],
+    /// Group Knob: which knob (0..3) and its value outside a group.
+    pub knob_index: u8,
+    pub knob_value: f32,
+    /// Parameter drivers: settings animated by modulation sources.
+    pub drivers: Vec<ParamDriver>,
+    /// Video Frame Picker: source (A/B), fixed vs offset mode, frame.
+    pub picker_source_b: bool,
+    pub picker_relative: bool,
+    pub picker_frame: i32,
+    /// Video Frame In: trim range in seconds (end 0 = to the end).
+    pub video_trim_start: f32,
+    pub video_trim_end: f32,
+    /// Shape Mask.
+    pub mask_shape: dither_core::dither::crossmod::MaskShape,
+    pub mask_cx: f32,
+    pub mask_cy: f32,
+    pub mask_w: f32,
+    pub mask_h: f32,
+    pub mask_angle: f32,
+    pub mask_feather: f32,
+    pub shape_invert: bool,
+    /// Paint Mask: brush dabs [x, y, radius, erase], brush settings, and
+    /// (not saved) whether painting on the preview is active / erasing.
+    pub paint_strokes: Vec<[f32; 4]>,
+    pub paint_soft: f32,
+    pub paint_brush: f32,
+    pub paint_invert: bool,
+    pub paint_active: bool,
+    pub paint_erase: bool,
+    /// Pixel Script expressions.
+    pub script_r: String,
+    pub script_g: String,
+    pub script_b: String,
+    /// Live Camera / Screen.
+    pub live_device: String,
+    pub live_w: u32,
+    pub live_h: u32,
+    pub live_fps: u32,
+    /// Controller key (e.g. "midi:cc:1:7", "osc:/fader1").
+    pub ctrl_key: String,
+    /// Scan Jitter.
+    pub jitter_band: u32,
+    pub jitter_amount: f32,
+    pub jitter_flicker: f32,
+    pub jitter_hold: u32,
+    pub jitter_seed: u32,
+    /// Fx nodes: generic parameter block (see `fx::FxKind::params`) and text.
+    pub fx: [f32; 8],
+    pub fx_text: String,
+    /// Palette Editor: swatches, per-swatch locks, colours to grab from the
+    /// picture, bits per channel, follow the picture live.
+    pub pal_colors: Vec<[f32; 4]>,
+    pub pal_locks: Vec<bool>,
+    pub pal_count: u32,
+    pub pal_bits: u32,
+    pub pal_live: bool,
+    /// Settings kept fixed by "Randomise".
+    pub rand_locks: Vec<String>,
+    /// Node shown collapsed (settings hidden).
+    pub collapsed: bool,
+    /// Temporal Noise pattern (see `effects::TEMPORAL_PATTERNS`).
+    pub temporal_pattern: u32,
+    /// Noise node (reuses `gen_width`/`gen_height` for size).
+    pub noise_kind: dither_core::dither::effects::NoiseKind,
+    pub noise_scale: u32,
+    pub noise_octaves: u32,
+    pub noise_gen_seed: u32,
+    pub noise_speed: f32,
+    /// ColorRamp node: `(position 0..1, rgba 0..1)` stops, unsorted (the
+    /// editor keeps indices stable while dragging; evaluation sorts).
+    pub ramp_stops: Vec<(f32, [f32; 4])>,
+    /// ApplyLut: source file (saved) + parsed table (runtime) + mix.
+    pub lut_path: Option<PathBuf>,
+    pub lut: Option<std::sync::Arc<dither_core::dither::lut::Lut>>,
+    pub lut_mix: f32,
+    /// AudioReactive: source file (saved), analyzed envelopes (runtime),
+    /// band, gain, smoothing, floor, and whether it's the export soundtrack.
+    pub audio_path: Option<PathBuf>,
+    pub audio_env: Option<std::sync::Arc<dither_core::dither::audio::AudioEnvelope>>,
+    pub audio_band: dither_core::dither::audio::AudioBand,
+    pub audio_gain: f32,
+    pub audio_smooth: f32,
+    pub audio_floor: f32,
+    pub audio_for_export: bool,
 }
 
 /// Custom events bubbled up from a node's inline UI (button clicks,
 /// dropdown changes) that the editor screen needs to react to outside
 /// of the node-drawing code itself -- e.g. opening a native file dialog
 /// isn't something `bottom_ui` can safely do while mid-draw.
+/// Datamosh node knobs, bundled for `EditorResponse::SetMosh`.
+#[derive(Clone, Copy, Debug)]
+pub struct MoshSettings {
+    pub block: u32,
+    pub search: u32,
+    pub amplify: f32,
+    pub residual: f32,
+    pub heal: f32,
+    pub start: u32,
+    pub refresh: u32,
+}
+
 #[derive(Clone, Debug)]
 pub enum EditorResponse {
     LoadImage(ene::NodeId),
@@ -1111,6 +1955,61 @@ pub enum EditorResponse {
     /// via `add_input_param`/`remove_input_param`, not just a `user_data`
     /// field write.
     ToggleModulation(ene::NodeId, bool),
+    /// Curve node: replace its keyframe control points. The `bool` is
+    /// `commit` -- true means reevaluate the graph now (drag released),
+    /// false means just store the points (mid-drag, no heavy reeval).
+    SetCurve(ene::NodeId, Vec<(f32, f32)>, bool),
+    /// bands, thickness, invert.
+    SetContourLines(ene::NodeId, u32, u32, bool),
+    /// cell, angle, invert.
+    SetHalftone(ene::NodeId, u32, f32, dither_core::dither::effects::HalftoneShape, bool),
+    /// ToneCurve: points + commit flag (same drag semantics as Curve).
+    SetToneCurve(ene::NodeId, Vec<(f32, f32)>, bool),
+    SetToneChannel(ene::NodeId, dither_core::dither::effects::ToneChannel),
+    /// PolarCoords: to_polar, cx, cy.
+    SetPolar(ene::NodeId, bool, f32, f32),
+    /// Kaleidoscope: segments, angle, cx, cy.
+    SetKaleidoscope(ene::NodeId, u32, f32, f32, f32),
+    /// Twirl: strength, radius, cx, cy.
+    SetTwirl(ene::NodeId, f32, f32, f32, f32),
+    /// TemporalNoise: width, height, scale, seed, speed.
+    SetTemporalNoise(ene::NodeId, u32, u32, u32, u32, f32),
+    /// Feedback: decay, mode.
+    SetFeedback(ene::NodeId, f32, dither_core::dither::effects::FeedbackMode),
+    ResetFeedback(ene::NodeId),
+    /// Noise: width, height, kind, scale, octaves, seed, speed.
+    SetNoise(ene::NodeId, u32, u32, dither_core::dither::effects::NoiseKind, u32, u32, u32, f32),
+    /// ColorRamp: stops + commit flag (drag = live store, release = eval).
+    SetRampStops(ene::NodeId, Vec<(f32, [f32; 4])>, bool),
+    /// ApplyLut: open a file dialog and load a .cube / Hald CLUT.
+    LoadLut(ene::NodeId),
+    SetLutMix(ene::NodeId, f32),
+    LoadAudio(ene::NodeId),
+    /// band, gain, smooth, floor, use-as-soundtrack.
+    SetAudio(ene::NodeId, dither_core::dither::audio::AudioBand, f32, f32, f32, bool),
+    SetChromaticAberration(ene::NodeId, f32),
+    /// threshold, radius, intensity.
+    SetBloom(ene::NodeId, f32, u32, f32),
+    SetExtractChannel(ene::NodeId, dither_core::dither::effects::ChannelKind),
+    SetCombineChannels(ene::NodeId, dither_core::dither::effects::JoinMode),
+    SetBuiltinPalette(ene::NodeId, dither_core::dither::palette::PalettePreset),
+    SetCmykHalftone(ene::NodeId, u32),
+    SetErrorSerpentine(ene::NodeId, bool),
+    /// spacing, length, invert.
+    SetFlowField(ene::NodeId, u32, f32, bool),
+    SetAsciiDither(ene::NodeId, u32, bool),
+    /// quality, block_shift, corruption, seed.
+    SetJpegGlitch(ene::NodeId, f32, u32, f32, u32),
+    /// spacing, thickness, amount, vertical, invert, dot_spacing.
+    SetLineContour(ene::NodeId, u32, u32, f32, bool, bool, u32),
+    /// Line Contour wobble: [amount, length, speed, spike], seed.
+    SetLineNoise(ene::NodeId, [f32; 4], u32),
+    /// Toggle a node's Bypass (pass input straight through).
+    SetBypass(ene::NodeId, bool),
+    /// invert, feather (px), amount
+    SetEffectMask(ene::NodeId, bool, f32, f32),
+    /// Switch node: false = pass A, true = pass B.
+    SetSwitch(ene::NodeId, bool),
     SetDisplaceImage(ene::NodeId, f32, f32),
     SetDisplacePattern(ene::NodeId, f32),
     SetColorDither(ene::NodeId, u32, KernelChoice),
@@ -1136,6 +2035,61 @@ pub enum EditorResponse {
     SetLevels(ene::NodeId, f32, f32, f32),
     SetThresholdHard(ene::NodeId, f32),
     SetEmboss(ene::NodeId, f32, f32),
+    /// Datamosh settings / reset state / set start frame = current frame.
+    SetMosh(ene::NodeId, MoshSettings),
+    ResetMosh(ene::NodeId),
+    SetMoshStartHere(ene::NodeId),
+    SetModMix(ene::NodeId, dither_core::dither::crossmod::MixMode, f32, bool),
+    SetSignalMod(ene::NodeId, dither_core::dither::crossmod::SignalOp, f32, f32, f32),
+    SetTransfer(ene::NodeId, dither_core::dither::crossmod::TransferMode, f32, u32),
+    /// LFO: shape, [rate, phase, duty, min, max], seed.
+    SetLfo(ene::NodeId, dither_core::dither::signals::LfoShape, [f32; 5], u32),
+    /// Beat Pulse: band, [sensitivity, min gap, bpm, attack, decay], use bpm.
+    SetBeat(ene::NodeId, dither_core::dither::audio::AudioBand, [f32; 5], bool),
+    SetStats(ene::NodeId, dither_core::dither::signals::StatKind, f32, bool),
+    SetSlit(ene::NodeId, dither_core::dither::tape::SlitMode, u32, u32, bool),
+    ResetSlit(ene::NodeId),
+    /// VHS: [bleed, tracking, noise, wobble, fade], seed.
+    SetVhs(ene::NodeId, [f32; 5], u32),
+    SetPatternEqualize(ene::NodeId, bool),
+    SetGroup(ene::NodeId, String, [f32; 4]),
+    Ungroup(ene::NodeId),
+    SetKnob(ene::NodeId, u8, f32),
+    SetDrivers(ene::NodeId, Vec<ParamDriver>),
+    OpenGroup(ene::NodeId),
+    SetAudioExport(ene::NodeId, bool),
+    /// Video Frame Picker: source B, offset mode, frame.
+    SetPicker(ene::NodeId, bool, bool, i32),
+    SetPickerHere(ene::NodeId),
+    /// Video Frame In trim (seconds); `TrimHere(node, is_end)`.
+    SetVideoTrim(ene::NodeId, f32, f32),
+    SetVideoTrimHere(ene::NodeId, bool),
+    /// Shape Mask: shape, [cx, cy, w, h, angle, feather], invert.
+    SetMask(ene::NodeId, dither_core::dither::crossmod::MaskShape, [f32; 6], bool),
+    /// Paint Mask: brush size, softness, invert, painting active, erase.
+    SetPaint(ene::NodeId, f32, f32, bool, bool, bool),
+    ClearPaint(ene::NodeId),
+    SetScript(ene::NodeId, String, String, String),
+    SetLive(ene::NodeId, String, u32, u32, u32),
+    RefreshDevices,
+    /// Restart a Live Camera / Screen node's capture.
+    RetryLive(ene::NodeId),
+    SetController(ene::NodeId, String),
+    /// Video Frame In (false) / In B (true) asked to load a video.
+    LoadVideoFromNode(bool),
+    /// Scan Jitter: band, amount, flicker, hold, seed.
+    SetJitter(ene::NodeId, u32, f32, f32, u32, u32),
+    /// Fx node parameters and text.
+    SetFx(ene::NodeId, [f32; 8], String),
+    /// Palette Editor: swatches, locks, count, bits, live.
+    SetPaletteEditor(ene::NodeId, Vec<[f32; 4]>, Vec<bool>, u32, u32, bool),
+    /// Palette Editor actions: 0 shuffle, 1 from picture, 2 import, 3 export.
+    PaletteAction(ene::NodeId, u8),
+    RandomiseNode(ene::NodeId),
+    SetRandLocks(ene::NodeId, Vec<String>),
+    ToggleCollapse(ene::NodeId),
+    SetTemporalPattern(ene::NodeId, u32),
+    LearnController(ene::NodeId),
     /// Rebuilds a Convert node's "input"/"output" ports to new types
     /// (see `retype_input_port`/`retype_output_port`) -- unlike every
     /// other `Set*` response, this one can't be handled by just writing
@@ -1185,14 +2139,254 @@ impl ene::NodeDataTrait for EditorNodeData {
         Vec::new()
     }
 
+    fn titlebar_color(
+        &self,
+        _ui: &egui::Ui,
+        _node_id: ene::NodeId,
+        _graph: &ene::Graph<EditorNodeData, EditorDataType, EditorValueType>,
+        user_state: &mut EditorUserState,
+    ) -> Option<egui::Color32> {
+        Some(category_color(self.template.category(), user_state.theme))
+    }
+
     fn bottom_ui(
         &self,
         ui: &mut egui::Ui,
         node_id: ene::NodeId,
         _graph: &ene::Graph<EditorNodeData, EditorDataType, EditorValueType>,
-        _user_state: &mut EditorUserState,
+        user_state: &mut EditorUserState,
     ) -> Vec<ene::NodeResponse<EditorResponse, EditorNodeData>> {
         let mut responses = Vec::new();
+        // The node library lays nodes out in a fixed 200 px-wide box that
+        // doesn't follow the zoom, so full-width items (separators, wrapped
+        // labels, headers) kept nodes the same width at every zoom while
+        // everything else shrank/grew -- the "lateral stretch". Pin this
+        // section's width to the zoomed size instead.
+        let z = node_zoom(ui);
+        ui.set_max_width(NODE_BODY_WIDTH * z);
+        // Collapse toggle, output info and live thumbnail.
+        ui.horizontal(|ui| {
+            let label = if self.collapsed { "+ show settings" } else { "- hide" };
+            if ui.small_button(label).on_hover_text("Collapse / expand this node's settings").clicked() {
+                responses.push(ene::NodeResponse::User(EditorResponse::ToggleCollapse(node_id)));
+            }
+            if let Some(info) = user_state.node_info.get(&node_id) {
+                ui.label(egui::RichText::new(info).small().weak());
+            }
+        });
+        if let Some((tex, size)) = user_state.node_thumbs.get(&node_id) {
+            let w = 120.0 * z;
+            ui.image((*tex, egui::vec2(w, w * size.y / size.x.max(1.0))));
+        }
+        if self.collapsed {
+            return responses;
+        }
+        // The node library scales most spacing with the zoom but not the
+        // dropdown width, so combo boxes stayed full-size and stretched the
+        // node when zoomed out. Scale it here (egui's default is 100 px).
+        ui.spacing_mut().combo_width = 100.0 * z;
+
+        // Solo preview: any node that outputs an image gets a one-click
+        // "Preview" button that makes it the active preview output, so you
+        // can inspect any stage of the chain without wiring an Image
+        // Output. (ImageOutput has its own "Preview This Output" button.)
+        if self.template != EditorNodeTemplate::ImageOutput
+            && self.template.ports().1.first() == Some(&"image")
+            && user_state.selected.contains(&node_id)
+            && ui
+                .button("Preview")
+                .on_hover_text("Preview this node's output (solo). Shortcut: select a node and press P. Switch back with an Image Output's Preview.")
+                .clicked()
+        {
+            responses.push(ene::NodeResponse::User(EditorResponse::SetActiveOutput(node_id)));
+        }
+
+        // Per-node Bypass toggle: when on, this node passes its input
+        // straight through (see the build bridge in `reevaluate_scaled`),
+        // so you can A/B a block in or out without unwiring it. Shown only
+        // on nodes it makes sense for (image transforms).
+        if self.template.is_bypassable() {
+            let mut bypassed = self.bypassed;
+            if ui
+                .checkbox(&mut bypassed, "Bypass")
+                .on_hover_text("Skip this node -- pass its input straight through. Toggle blocks in/out without rewiring.")
+                .changed()
+            {
+                responses.push(ene::NodeResponse::User(EditorResponse::SetBypass(node_id, bypassed)));
+            }
+            if self.bypassed {
+                ui.label(egui::RichText::new("(bypassed)").small().weak());
+            }
+        }
+
+        // Effect mask controls, shown once a mask is wired in.
+        let mask_wired = self.template.has_effect_mask()
+            && _graph
+                .nodes
+                .get(node_id)
+                .and_then(|n| n.get_input(EFFECT_MASK_PORT).ok())
+                .is_some_and(|input| _graph.connections.get(input).is_some());
+        if mask_wired {
+            let (mut inv, mut feather, mut amount) = (self.effect_mask_invert, self.effect_mask_feather, self.effect_mask_amount);
+            let mut changed = false;
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Effect mask").small().strong());
+                changed |= ui.checkbox(&mut inv, "invert").changed();
+            });
+            changed |= ui.add(egui::Slider::new(&mut feather, 0.0..=80.0).text("feather px")).changed();
+            changed |= ui.add(egui::Slider::new(&mut amount, 0.0..=1.0).text("amount")).changed();
+            if changed {
+                responses.push(ene::NodeResponse::User(EditorResponse::SetEffectMask(node_id, inv, feather, amount)));
+            }
+        }
+
+        // Parameter drivers ("animate any setting"), shown on selected nodes.
+        let driver_fields = self.template.driver_fields();
+        if !driver_fields.is_empty() && (user_state.selected.contains(&node_id) || !self.drivers.is_empty()) {
+            let mut drivers = self.drivers.clone();
+            let mut changed = false;
+            egui::CollapsingHeader::new(format!("Animate settings ({})", drivers.len()))
+                .id_salt(("drivers", node_id))
+                .show(ui, |ui| {
+                    let mut remove = None;
+                    for (i, d) in drivers.iter_mut().enumerate() {
+                        ui.horizontal(|ui| {
+                            egui::ComboBox::from_id_salt(("drv_field", node_id, i))
+                                .selected_text(pretty_field_for(self.template, &d.field))
+                                .show_ui(ui, |ui| {
+                                    for f in driver_fields {
+                                        changed |= ui.selectable_value(&mut d.field, f.to_string(), pretty_field_for(self.template, f)).changed();
+                                    }
+                                });
+                            if ui.small_button("x").clicked() {
+                                remove = Some(i);
+                            }
+                        });
+                        let src_label = user_state
+                            .mod_sources
+                            .iter()
+                            .find(|(u, _)| *u == d.source_uid)
+                            .map(|(_, l)| l.clone())
+                            .unwrap_or_else(|| "(pick a source)".to_owned());
+                        egui::ComboBox::from_id_salt(("drv_src", node_id, i))
+                            .selected_text(src_label)
+                            .show_ui(ui, |ui| {
+                                for (u, l) in &user_state.mod_sources {
+                                    changed |= ui.selectable_value(&mut d.source_uid, *u, l.as_str()).changed();
+                                }
+                            });
+                        if d.keys.is_empty() {
+                            ui.horizontal(|ui| {
+                                changed |= ui.add(egui::DragValue::new(&mut d.min).speed(0.01).prefix("from ")).changed();
+                                changed |= ui.add(egui::DragValue::new(&mut d.max).speed(0.01).prefix("to ")).changed();
+                            });
+                        }
+                        // Keyframes: set the node's slider, move the timeline,
+                        // press "Key here"; keys override the source.
+                        ui.horizontal(|ui| {
+                            if ui
+                                .small_button("Key here")
+                                .on_hover_text("Record this setting's current value at the current time. Once a setting has keyframes it follows them (linear in between) instead of the source.")
+                                .clicked()
+                            {
+                                let val = get_driver_field(self, &d.field);
+                                let t = user_state.time;
+                                d.keys.retain(|(kt, _)| (kt - t).abs() > 1e-4);
+                                d.keys.push((t, val));
+                                d.keys.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+                                changed = true;
+                            }
+                            if !d.keys.is_empty() && ui.small_button("Clear keys").clicked() {
+                                d.keys.clear();
+                                changed = true;
+                            }
+                            if !d.keys.is_empty() {
+                                let names = ["Linear", "Ease in", "Ease out", "Ease in-out", "Hold"];
+                                egui::ComboBox::from_id_salt(("drv_ease", node_id, i))
+                                    .selected_text(names[(d.ease as usize).min(4)])
+                                    .show_ui(ui, |ui| {
+                                        for (k, n) in names.iter().enumerate() {
+                                            changed |= ui.selectable_value(&mut d.ease, k as u8, *n).changed();
+                                        }
+                                    });
+                            }
+                        });
+                        if !d.keys.is_empty() {
+                            let zz = node_zoom(ui);
+                            let (rect, _) = ui.allocate_exact_size(egui::vec2(200.0, 12.0) * zz, egui::Sense::hover());
+                            let painter = ui.painter_at(rect);
+                            painter.rect_filled(rect, egui::CornerRadius::same(2), egui::Color32::from_gray(25));
+                            for (kt, _) in &d.keys {
+                                let x = rect.left() + kt.clamp(0.0, 1.0) * rect.width();
+                                painter.circle_filled(egui::pos2(x, rect.center().y), 3.0 * zz, egui::Color32::from_rgb(255, 200, 80));
+                            }
+                            let px = rect.left() + user_state.time.clamp(0.0, 1.0) * rect.width();
+                            painter.line_segment([egui::pos2(px, rect.top()), egui::pos2(px, rect.bottom())], egui::Stroke::new(1.0_f32, egui::Color32::WHITE));
+                        }
+                        ui.separator();
+                    }
+                    if let Some(i) = remove {
+                        drivers.remove(i);
+                        changed = true;
+                    }
+                    if ui
+                        .button("+ Animate a setting")
+                        .on_hover_text("Drive one of this node's settings from an LFO, Beat Pulse, Curve, Audio Reactive, Image Stats or other modulation node: the setting sweeps from 'from' to 'to' as the source goes 0 -> 1.")
+                        .clicked()
+                    {
+                        let f = driver_fields[0];
+                        let cur = get_driver_field(self, f);
+                        drivers.push(ParamDriver {
+                            field: f.to_owned(),
+                            source_uid: user_state.mod_sources.first().map(|(u, _)| *u).unwrap_or(0),
+                            min: cur,
+                            max: if cur == 0.0 { 1.0 } else { cur * 2.0 },
+                            keys: Vec::new(),
+                            ease: 0,
+                        });
+                        changed = true;
+                    }
+                    if user_state.mod_sources.is_empty() {
+                        ui.label(
+                            egui::RichText::new("Add an LFO, Beat Pulse, Curve, Audio Reactive or Image Stats node to use as a source.")
+                                .weak()
+                                .small(),
+                        );
+                    }
+                });
+            if changed {
+                responses.push(ene::NodeResponse::User(EditorResponse::SetDrivers(node_id, drivers)));
+            }
+        }
+        if !driver_fields.is_empty() && user_state.selected.contains(&node_id) {
+            egui::CollapsingHeader::new("Randomise")
+                .id_salt(("randomise", node_id))
+                .show(ui, |ui| {
+                    if ui
+                        .button("Randomise settings")
+                        .on_hover_text("Shake up this node's settings (Shift+R does all selected nodes). Locked ones stay put; Cmd/Ctrl+Z undoes.")
+                        .clicked()
+                    {
+                        responses.push(ene::NodeResponse::User(EditorResponse::RandomiseNode(node_id)));
+                    }
+                    let mut locks = self.rand_locks.clone();
+                    let mut lchanged = false;
+                    for f in driver_fields {
+                        let mut on = locks.iter().any(|l| l == f);
+                        if ui.checkbox(&mut on, format!("lock {}", pretty_field_for(self.template, f))).changed() {
+                            if on {
+                                locks.push(f.to_string());
+                            } else {
+                                locks.retain(|l| l != f);
+                            }
+                            lchanged = true;
+                        }
+                    }
+                    if lchanged {
+                        responses.push(ene::NodeResponse::User(EditorResponse::SetRandLocks(node_id, locks)));
+                    }
+                });
+        }
 
         match self.template {
             EditorNodeTemplate::ImageInput => {
@@ -1241,6 +2435,18 @@ impl ene::NodeDataTrait for EditorNodeData {
 
             EditorNodeTemplate::ErrorDiffusion => {
                 let mut choice = self.kernel_choice;
+                // Step through the algorithms with < >.
+                ui.horizontal(|ui| {
+                    let all = KernelChoice::ALL;
+                    let i = all.iter().position(|k| *k == choice).unwrap_or(0);
+                    if ui.small_button("<").clicked() {
+                        responses.push(ene::NodeResponse::User(EditorResponse::SetKernel(node_id, all[(i + all.len() - 1) % all.len()])));
+                    }
+                    if ui.small_button(">").clicked() {
+                        responses.push(ene::NodeResponse::User(EditorResponse::SetKernel(node_id, all[(i + 1) % all.len()])));
+                    }
+                    ui.label(egui::RichText::new(format!("{}/{}", i + 1, all.len())).small().weak());
+                });
                 egui::ComboBox::from_id_salt(("kernel_choice", node_id))
                     .selected_text(choice.label())
                     .show_ui(ui, |ui| {
@@ -1255,6 +2461,10 @@ impl ene::NodeDataTrait for EditorNodeData {
                             }
                         }
                     });
+                let mut serp = self.error_serpentine;
+                if ui.checkbox(&mut serp, "Serpentine").changed() {
+                    responses.push(ene::NodeResponse::User(EditorResponse::SetErrorSerpentine(node_id, serp)));
+                }
             }
 
             EditorNodeTemplate::BayerPattern => {
@@ -1318,6 +2528,7 @@ impl ene::NodeDataTrait for EditorNodeData {
                         node_id, factor,
                     )));
                 }
+                modulation_drawer_ui(self.show_modulation, ui, node_id, &[("factor (per-time)", "mod_factor")], &mut responses);
             }
 
             EditorNodeTemplate::UpscaleNearest => {
@@ -1330,6 +2541,7 @@ impl ene::NodeDataTrait for EditorNodeData {
                         node_id, factor,
                     )));
                 }
+                modulation_drawer_ui(self.show_modulation, ui, node_id, &[("factor (per-time)", "mod_factor")], &mut responses);
             }
 
             EditorNodeTemplate::Blend => {
@@ -1372,6 +2584,7 @@ impl ene::NodeDataTrait for EditorNodeData {
                         node_id, levels,
                     )));
                 }
+                modulation_drawer_ui(self.show_modulation, ui, node_id, &[("levels (per-time)", "mod_levels")], &mut responses);
             }
 
             EditorNodeTemplate::ClusteredDotPattern => {
@@ -1398,7 +2611,7 @@ impl ene::NodeDataTrait for EditorNodeData {
                 ui.label(egui::RichText::new("vars: l, x, y  fns: sin cos abs sqrt floor ceil min max pow clamp").small().weak());
                 let response = ui.add(
                     egui::TextEdit::singleline(&mut expression)
-                        .desired_width(220.0)
+                        .desired_width(220.0 * node_zoom(ui))
                         .hint_text("e.g. l + sin(x*20)*0.1"),
                 );
                 if response.changed() {
@@ -1499,6 +2712,7 @@ impl ene::NodeDataTrait for EditorNodeData {
                         map_is_pattern,
                     )));
                 }
+                modulation_drawer_ui(self.show_modulation, ui, node_id, &[("strength (per-time)", "mod_strength")], &mut responses);
             }
 
             EditorNodeTemplate::DisplacePattern => {
@@ -1769,6 +2983,7 @@ impl ene::NodeDataTrait for EditorNodeData {
                 if changed {
                     responses.push(ene::NodeResponse::User(EditorResponse::SetMosaic(node_id, cell_size)));
                 }
+                modulation_drawer_ui(self.show_modulation, ui, node_id, &[("cell size (per-time)", "mod_cell")], &mut responses);
             }
 
             EditorNodeTemplate::Kuwahara => {
@@ -1781,6 +2996,7 @@ impl ene::NodeDataTrait for EditorNodeData {
                 if changed {
                     responses.push(ene::NodeResponse::User(EditorResponse::SetKuwahara(node_id, radius)));
                 }
+                modulation_drawer_ui(self.show_modulation, ui, node_id, &[("radius (per-time)", "mod_radius")], &mut responses);
             }
 
             EditorNodeTemplate::PinchBulge => {
@@ -1958,6 +3174,7 @@ impl ene::NodeDataTrait for EditorNodeData {
                 if changed {
                     responses.push(ene::NodeResponse::User(EditorResponse::SetPerspectiveSkew(node_id, skew)));
                 }
+                modulation_drawer_ui(self.show_modulation, ui, node_id, &[("skew (per-time)", "mod_skew")], &mut responses);
             }
 
             EditorNodeTemplate::SliceGlitch => {
@@ -1983,6 +3200,7 @@ impl ene::NodeDataTrait for EditorNodeData {
                         seed,
                     )));
                 }
+                modulation_drawer_ui(self.show_modulation, ui, node_id, &[("max offset (per-time)", "mod_offset")], &mut responses);
             }
 
             EditorNodeTemplate::BitCrush => {
@@ -2013,6 +3231,7 @@ impl ene::NodeDataTrait for EditorNodeData {
                         node_id, cell_count, seed,
                     )));
                 }
+                modulation_drawer_ui(self.show_modulation, ui, node_id, &[("cells (per-time)", "mod_cells")], &mut responses);
             }
 
             EditorNodeTemplate::Crop => {
@@ -2051,6 +3270,7 @@ impl ene::NodeDataTrait for EditorNodeData {
                 if changed {
                     responses.push(ene::NodeResponse::User(EditorResponse::SetTile(node_id, repeat_x, repeat_y)));
                 }
+                modulation_drawer_ui(self.show_modulation, ui, node_id, &[("repeat (per-time)", "mod_repeat")], &mut responses);
             }
 
             EditorNodeTemplate::Levels => {
@@ -2086,6 +3306,359 @@ impl ene::NodeDataTrait for EditorNodeData {
                     responses.push(ene::NodeResponse::User(EditorResponse::SetThresholdHard(node_id, threshold)));
                 }
                 modulation_drawer_ui(self.show_modulation, ui, node_id, &[("threshold", "modulation")], &mut responses);
+            }
+
+            EditorNodeTemplate::Datamosh
+            | EditorNodeTemplate::DatamoshTransition
+            | EditorNodeTemplate::MotionSmear
+            | EditorNodeTemplate::DatamoshBloom
+            | EditorNodeTemplate::MotionTransfer => {
+                let mut st = MoshSettings {
+                    block: self.mosh_block,
+                    search: self.mosh_search,
+                    amplify: self.mosh_amplify,
+                    residual: self.mosh_residual,
+                    heal: self.mosh_heal,
+                    start: self.mosh_start,
+                    refresh: self.mosh_refresh,
+                };
+                let mut changed = false;
+                changed |= ui
+                    .add(egui::Slider::new(&mut st.block, 4..=64).text("block size"))
+                    .on_hover_text("Motion block size in pixels. Big = chunky codec blocks, small = finer motion (slower).")
+                    .changed();
+                changed |= ui
+                    .add(egui::Slider::new(&mut st.search, 0..=48).text("search range"))
+                    .on_hover_text("How far (pixels) to look for each block's motion. Raise for fast movement.")
+                    .changed();
+                changed |= ui
+                    .add(egui::Slider::new(&mut st.amplify, 0.0..=4.0).text("amplify"))
+                    .on_hover_text("Multiplies the motion each frame. >1 exaggerates the smear.")
+                    .changed();
+                changed |= ui
+                    .add(egui::Slider::new(&mut st.residual, 0.0..=1.0).text("residual"))
+                    .on_hover_text("0 = pure mosh. Higher adds back the codec 'difference' so real detail bleeds through.")
+                    .changed();
+                changed |= ui
+                    .add(egui::Slider::new(&mut st.heal, 0.0..=0.5).text("heal"))
+                    .on_hover_text("Blend toward the real frame each step, so the mosh slowly recovers.")
+                    .changed();
+                ui.horizontal(|ui| {
+                    ui.label("start frame");
+                    changed |= ui
+                        .add(egui::DragValue::new(&mut st.start).range(0..=1_000_000))
+                        .on_hover_text("Frames before this pass through untouched; at this frame the keyframe is taken, then moshing begins.")
+                        .changed();
+                });
+                ui.horizontal(|ui| {
+                    ui.label("new keyframe every");
+                    changed |= ui
+                        .add(egui::DragValue::new(&mut st.refresh).range(0..=10_000).suffix(" frames"))
+                        .on_hover_text("Take a fresh keyframe (I-frame) every N frames so the mosh resets and melts again. 0 = only once. \
+                                        Or wire a Beat Pulse / Controller into 'trigger' to reset on the beat.")
+                        .changed();
+                });
+                if changed {
+                    responses.push(ene::NodeResponse::User(EditorResponse::SetMosh(node_id, st)));
+                }
+                ui.horizontal(|ui| {
+                    if ui.button("Start here").on_hover_text("Set the start frame to the current working frame.").clicked() {
+                        responses.push(ene::NodeResponse::User(EditorResponse::SetMoshStartHere(node_id)));
+                    }
+                    if ui.button("Reset").on_hover_text("Drop the held picture: the next frame becomes a fresh keyframe.").clicked() {
+                        responses.push(ene::NodeResponse::User(EditorResponse::ResetMosh(node_id)));
+                    }
+                });
+                let hint = match self.template {
+                    EditorNodeTemplate::DatamoshTransition => "Wire the picture to melt into the 'keyframe' port.",
+                    EditorNodeTemplate::MotionTransfer => "Wire the clip whose motion you want into 'motion'.",
+                    _ => "Advances per frame: scrub or render the video.",
+                };
+                ui.label(egui::RichText::new(hint).weak().small());
+            }
+
+            EditorNodeTemplate::ModMix => {
+                let mut mode = self.modmix_mode;
+                let mut amount = self.modmix_amount;
+                let mut invert = self.modmix_invert;
+                let mut changed = false;
+                egui::ComboBox::from_id_salt(("modmix_mode", node_id))
+                    .selected_text(mode.label())
+                    .show_ui(ui, |ui| {
+                        for cand in dither_core::dither::crossmod::MixMode::ALL {
+                            changed |= ui.selectable_value(&mut mode, cand, cand.label()).changed();
+                        }
+                    });
+                changed |= ui.add(egui::Slider::new(&mut amount, 0.0..=1.0).text("amount")).changed();
+                changed |= ui.checkbox(&mut invert, "Invert mask").changed();
+                if changed {
+                    responses.push(ene::NodeResponse::User(EditorResponse::SetModMix(node_id, mode, amount, invert)));
+                }
+            }
+
+            EditorNodeTemplate::SignalMod => {
+                use dither_core::dither::crossmod::SignalOp;
+                let mut op = self.sig_op;
+                let mut depth = self.sig_depth;
+                let mut freq = self.sig_freq;
+                let mut angle = self.sig_angle;
+                let mut changed = false;
+                egui::ComboBox::from_id_salt(("sig_op", node_id))
+                    .selected_text(op.label())
+                    .show_ui(ui, |ui| {
+                        for cand in SignalOp::ALL {
+                            changed |= ui.selectable_value(&mut op, cand, cand.label()).changed();
+                        }
+                    });
+                changed |= ui.add(egui::Slider::new(&mut depth, 0.0..=1.0).text("depth")).changed();
+                if matches!(op, SignalOp::Fm | SignalOp::Interference | SignalOp::Heterodyne) {
+                    changed |= ui.add(egui::Slider::new(&mut freq, 0.25..=32.0).logarithmic(true).text("frequency")).changed();
+                }
+                if op == SignalOp::Fm {
+                    changed |= ui.add(egui::Slider::new(&mut angle, 0.0..=360.0).text("direction")).changed();
+                }
+                if changed {
+                    responses.push(ene::NodeResponse::User(EditorResponse::SetSignalMod(node_id, op, depth, freq, angle)));
+                }
+            }
+
+            EditorNodeTemplate::Transfer => {
+                use dither_core::dither::crossmod::TransferMode;
+                let mut mode = self.xfer_mode;
+                let mut amount = self.xfer_amount;
+                let mut radius = self.xfer_radius;
+                let mut changed = false;
+                egui::ComboBox::from_id_salt(("xfer_mode", node_id))
+                    .selected_text(mode.label())
+                    .show_ui(ui, |ui| {
+                        for cand in TransferMode::ALL {
+                            changed |= ui.selectable_value(&mut mode, cand, cand.label()).changed();
+                        }
+                    });
+                changed |= ui.add(egui::Slider::new(&mut amount, 0.0..=2.0).text("amount")).changed();
+                if mode == TransferMode::DetailFromB {
+                    changed |= ui.add(egui::Slider::new(&mut radius, 1..=32).text("detail radius")).changed();
+                }
+                if changed {
+                    responses.push(ene::NodeResponse::User(EditorResponse::SetTransfer(node_id, mode, amount, radius)));
+                }
+            }
+
+            EditorNodeTemplate::Lfo => {
+                use dither_core::dither::signals::LfoShape;
+                let mut shape = self.lfo_shape;
+                let mut v = [self.lfo_rate, self.lfo_phase, self.lfo_duty, self.lfo_min, self.lfo_max];
+                let mut seed = self.lfo_seed;
+                let mut changed = false;
+                egui::ComboBox::from_id_salt(("lfo_shape", node_id))
+                    .selected_text(shape.label())
+                    .show_ui(ui, |ui| {
+                        for cand in LfoShape::ALL {
+                            changed |= ui.selectable_value(&mut shape, cand, cand.label()).changed();
+                        }
+                    });
+                changed |= ui
+                    .add(egui::Slider::new(&mut v[0], 0.01..=20.0).logarithmic(true).text("rate (Hz)"))
+                    .on_hover_text("Cycles per second of timeline time.")
+                    .changed();
+                changed |= ui.add(egui::Slider::new(&mut v[1], 0.0..=1.0).text("phase")).changed();
+                if shape == LfoShape::Square {
+                    changed |= ui.add(egui::Slider::new(&mut v[2], 0.0..=1.0).text("duty")).changed();
+                }
+                changed |= ui.add(egui::Slider::new(&mut v[3], 0.0..=1.0).text("min")).changed();
+                changed |= ui.add(egui::Slider::new(&mut v[4], 0.0..=1.0).text("max")).changed();
+                if matches!(shape, LfoShape::SampleHold | LfoShape::SmoothRandom) {
+                    changed |= ui.add(egui::DragValue::new(&mut seed).prefix("Seed ")).changed();
+                }
+                if changed {
+                    responses.push(ene::NodeResponse::User(EditorResponse::SetLfo(node_id, shape, v, seed)));
+                }
+            }
+
+            EditorNodeTemplate::BeatPulse => {
+                let mut band = self.audio_band;
+                let mut v = [self.beat_sensitivity, self.beat_min_gap, self.beat_bpm, self.beat_attack, self.beat_decay];
+                let mut use_bpm = self.beat_use_bpm;
+                let mut changed = false;
+                changed |= ui.checkbox(&mut use_bpm, "Metronome (BPM) instead of audio").changed();
+                if use_bpm {
+                    ui.horizontal(|ui| {
+                        ui.label("BPM");
+                        changed |= ui.add(egui::DragValue::new(&mut v[2]).range(20.0..=400.0).speed(0.5)).changed();
+                    });
+                } else {
+                    let name = self
+                        .audio_path
+                        .as_ref()
+                        .and_then(|p| p.file_name())
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "(no audio loaded)".to_owned());
+                    ui.label(name);
+                    ui.horizontal(|ui| {
+                        if ui.button("Load Audio...").clicked() {
+                            responses.push(ene::NodeResponse::User(EditorResponse::LoadAudio(node_id)));
+                        }
+                        let mut exp = self.audio_for_export;
+                        if ui
+                            .checkbox(&mut exp, "Soundtrack")
+                            .on_hover_text("Use this audio as the soundtrack of rendered videos/animations.")
+                            .changed()
+                        {
+                            responses.push(ene::NodeResponse::User(EditorResponse::SetAudioExport(node_id, exp)));
+                        }
+                    });
+                    if self.audio_path.is_none() {
+                        ui.label(egui::RichText::new("No file: uses the Video panel soundtrack, if set.").weak().small());
+                    }
+                    egui::ComboBox::from_id_salt(("beat_band", node_id))
+                        .selected_text(band.label())
+                        .show_ui(ui, |ui| {
+                            for cand in dither_core::dither::audio::AudioBand::ALL {
+                                changed |= ui.selectable_value(&mut band, cand, cand.label()).changed();
+                            }
+                        });
+                    changed |= ui
+                        .add(egui::Slider::new(&mut v[0], 0.0..=1.0).text("sensitivity"))
+                        .on_hover_text("Higher catches quieter hits.")
+                        .changed();
+                    changed |= ui
+                        .add(egui::Slider::new(&mut v[1], 0.03..=1.0).text("min gap (s)"))
+                        .on_hover_text("Shortest time between two beats.")
+                        .changed();
+                }
+                changed |= ui.add(egui::Slider::new(&mut v[3], 0.0..=0.5).text("attack (s)")).changed();
+                changed |= ui.add(egui::Slider::new(&mut v[4], 0.02..=2.0).logarithmic(true).text("decay (s)")).changed();
+                if changed {
+                    responses.push(ene::NodeResponse::User(EditorResponse::SetBeat(node_id, band, v, use_bpm)));
+                }
+            }
+
+            EditorNodeTemplate::ImageStats => {
+                use dither_core::dither::signals::StatKind;
+                let mut kind = self.stats_kind;
+                let mut gain = self.stats_gain;
+                let mut invert = self.stats_invert;
+                let mut changed = false;
+                egui::ComboBox::from_id_salt(("stats_kind", node_id))
+                    .selected_text(kind.label())
+                    .show_ui(ui, |ui| {
+                        for cand in StatKind::ALL {
+                            changed |= ui.selectable_value(&mut kind, cand, cand.label()).changed();
+                        }
+                    });
+                changed |= ui.add(egui::Slider::new(&mut gain, 0.0..=10.0).text("gain")).changed();
+                changed |= ui.checkbox(&mut invert, "Invert").changed();
+                if changed {
+                    responses.push(ene::NodeResponse::User(EditorResponse::SetStats(node_id, kind, gain, invert)));
+                }
+                if kind == StatKind::Motion {
+                    ui.label(egui::RichText::new("Motion updates as you scrub or render.").weak().small());
+                }
+            }
+
+            EditorNodeTemplate::TimeDisplace => {
+                use dither_core::dither::tape::SlitMode;
+                let mut mode = self.slit_mode;
+                let mut depth = self.slit_depth;
+                let mut block = self.slit_block;
+                let mut smooth = self.slit_smooth;
+                let mut changed = false;
+                egui::ComboBox::from_id_salt(("slit_mode", node_id))
+                    .selected_text(mode.label())
+                    .show_ui(ui, |ui| {
+                        for cand in SlitMode::ALL {
+                            changed |= ui.selectable_value(&mut mode, cand, cand.label()).changed();
+                        }
+                    });
+                changed |= ui
+                    .add(egui::Slider::new(&mut depth, 2..=64).text("frames"))
+                    .on_hover_text("How far back in time it reaches. Each frame of history uses memory (about 8 MB per 1080p frame).")
+                    .changed();
+                if mode == SlitMode::Blocks {
+                    changed |= ui.add(egui::Slider::new(&mut block, 4..=256).text("block size")).changed();
+                }
+                changed |= ui.checkbox(&mut smooth, "Blend between frames").changed();
+                if changed {
+                    responses.push(ene::NodeResponse::User(EditorResponse::SetSlit(node_id, mode, depth, block, smooth)));
+                }
+                ui.horizontal(|ui| {
+                    let stored = self.slit_history.len();
+                    let capped = stored > 0
+                        && stored + 1 < self.slit_depth as usize
+                        && self.slit_history[0].pixels.len() * (stored + 1) > 1_400_000_000;
+                    let note = if capped { " (memory-capped)" } else { "" };
+                    ui.label(egui::RichText::new(format!("{stored} frames stored{note}")).weak().small());
+                    if ui.small_button("Reset").clicked() {
+                        responses.push(ene::NodeResponse::User(EditorResponse::ResetSlit(node_id)));
+                    }
+                });
+            }
+
+            EditorNodeTemplate::Vhs => {
+                let mut v = [self.vhs_bleed, self.vhs_tracking, self.vhs_noise, self.vhs_wobble, self.vhs_fade];
+                let mut seed = self.vhs_seed;
+                let mut changed = false;
+                changed |= ui.add(egui::Slider::new(&mut v[0], 0.0..=20.0).text("colour bleed")).changed();
+                changed |= ui.add(egui::Slider::new(&mut v[1], 0.0..=1.0).text("tracking")).changed();
+                changed |= ui.add(egui::Slider::new(&mut v[2], 0.0..=1.0).text("noise")).changed();
+                changed |= ui.add(egui::Slider::new(&mut v[3], 0.0..=1.0).text("wobble")).changed();
+                changed |= ui.add(egui::Slider::new(&mut v[4], 0.0..=1.0).text("fade")).changed();
+                changed |= ui.add(egui::DragValue::new(&mut seed).prefix("Seed ")).changed();
+                if changed {
+                    responses.push(ene::NodeResponse::User(EditorResponse::SetVhs(node_id, v, seed)));
+                }
+            }
+
+            EditorNodeTemplate::Group => {
+                let mut name = self.group_name.clone();
+                let mut knobs = self.group_knobs;
+                let mut changed = false;
+                changed |= ui.add(egui::TextEdit::singleline(&mut name).desired_width(160.0 * node_zoom(ui))).changed();
+                for (i, k) in knobs.iter_mut().enumerate() {
+                    changed |= ui.add(egui::Slider::new(k, 0.0..=1.0).text(format!("knob {}", i + 1))).changed();
+                }
+                if changed {
+                    responses.push(ene::NodeResponse::User(EditorResponse::SetGroup(node_id, name, knobs)));
+                }
+                let count = self.group_project.as_ref().map(|p| p.nodes.len()).unwrap_or(0);
+                ui.label(egui::RichText::new(format!("{count} nodes inside")).weak().small());
+                if ui
+                    .button("Open")
+                    .on_hover_text("Edit the inside of this group on the canvas (Esc / Back to parent to return).")
+                    .clicked()
+                {
+                    responses.push(ene::NodeResponse::User(EditorResponse::OpenGroup(node_id)));
+                }
+                if ui
+                    .button("Ungroup")
+                    .on_hover_text("Put the nodes back on the canvas to edit them (Cmd/Ctrl+Shift+G). Select them and press Cmd/Ctrl+G to group again.")
+                    .clicked()
+                {
+                    responses.push(ene::NodeResponse::User(EditorResponse::Ungroup(node_id)));
+                }
+            }
+
+            EditorNodeTemplate::GroupKnob => {
+                let mut idx = self.knob_index;
+                let mut value = self.knob_value;
+                let mut changed = false;
+                ui.horizontal(|ui| {
+                    ui.label("knob");
+                    for i in 0..4u8 {
+                        changed |= ui.selectable_value(&mut idx, i, format!("{}", i + 1)).changed();
+                    }
+                });
+                changed |= ui
+                    .add(egui::Slider::new(&mut value, 0.0..=1.0).text("value"))
+                    .on_hover_text("Used when this node isn't inside a group.")
+                    .changed();
+                if changed {
+                    responses.push(ene::NodeResponse::User(EditorResponse::SetKnob(node_id, idx, value)));
+                }
+            }
+
+            EditorNodeTemplate::GroupInputA | EditorNodeTemplate::GroupInputB | EditorNodeTemplate::GroupOutput => {
+                ui.label(egui::RichText::new("Group boundary (used inside a group).").weak().small());
             }
 
             EditorNodeTemplate::Emboss => {
@@ -2266,6 +3839,7 @@ impl ene::NodeDataTrait for EditorNodeData {
                         node_id, block_size, max_offset, seed,
                     )));
                 }
+                modulation_drawer_ui(self.show_modulation, ui, node_id, &[("max offset (per-time)", "mod_offset")], &mut responses);
             }
 
             EditorNodeTemplate::NoiseOverlay => {
@@ -2289,6 +3863,944 @@ impl ene::NodeDataTrait for EditorNodeData {
             EditorNodeTemplate::ImageOutput => {
                 if ui.button("Preview This Output").clicked() {
                     responses.push(ene::NodeResponse::User(EditorResponse::SetActiveOutput(node_id)));
+                }
+            }
+
+            EditorNodeTemplate::VideoFrameOut => {
+                // Same "make this the previewed output" action as Image
+                // Output; on Render Video, whatever feeds it is written.
+                if ui.button("Preview This Output").clicked() {
+                    responses.push(ene::NodeResponse::User(EditorResponse::SetActiveOutput(node_id)));
+                }
+            }
+
+            EditorNodeTemplate::VideoFrameIn => {
+                if ui.button("Load Video...").on_hover_text("Pick the video this graph runs on (same as the Video panel's Load Video).").clicked() {
+                    responses.push(ene::NodeResponse::User(EditorResponse::LoadVideoFromNode(false)));
+                }
+                ui.label(
+                    egui::RichText::new(user_state.video_name.clone().unwrap_or_else(|| "(no video loaded)".to_owned()))
+                        .small(),
+                );
+                ui.label(
+                    egui::RichText::new("Outputs the current video frame (scrub with the Video panel's working-frame slider).")
+                        .small()
+                        .weak(),
+                );
+                let mut start = self.video_trim_start;
+                let mut end = self.video_trim_end;
+                let mut changed = false;
+                ui.horizontal(|ui| {
+                    ui.label("Start");
+                    changed |= ui
+                        .add(egui::DragValue::new(&mut start).speed(0.05).range(0.0..=36_000.0).suffix(" s"))
+                        .changed();
+                    if ui.small_button("here").on_hover_text("Start at the current working frame.").clicked() {
+                        responses.push(ene::NodeResponse::User(EditorResponse::SetVideoTrimHere(node_id, false)));
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("End  ");
+                    changed |= ui
+                        .add(egui::DragValue::new(&mut end).speed(0.05).range(0.0..=36_000.0).suffix(" s"))
+                        .on_hover_text("0 = play to the end of the clip.")
+                        .changed();
+                    if ui.small_button("here").on_hover_text("End at the current working frame.").clicked() {
+                        responses.push(ene::NodeResponse::User(EditorResponse::SetVideoTrimHere(node_id, true)));
+                    }
+                });
+                if changed {
+                    responses.push(ene::NodeResponse::User(EditorResponse::SetVideoTrim(node_id, start, end)));
+                }
+                ui.label(egui::RichText::new("Playback and Render Video use only this range.").small().weak());
+            }
+
+            EditorNodeTemplate::LineTaper
+            | EditorNodeTemplate::ParticleScatter
+            | EditorNodeTemplate::EdgeTraceLines
+            | EditorNodeTemplate::ChromaticLineSplit
+            | EditorNodeTemplate::Afterglow
+            | EditorNodeTemplate::DepthFromImage
+            | EditorNodeTemplate::SubjectIsolation
+            | EditorNodeTemplate::GlowStreaks
+            | EditorNodeTemplate::TextOverlay
+            | EditorNodeTemplate::HalftoneLines
+            | EditorNodeTemplate::DitherLab
+            | EditorNodeTemplate::ReactionDiffusion
+            | EditorNodeTemplate::CellularAutomata
+            | EditorNodeTemplate::ParticleFlow
+            | EditorNodeTemplate::CoherentDiffusion
+            | EditorNodeTemplate::MaskMerge
+            | EditorNodeTemplate::KeyMask
+            | EditorNodeTemplate::MaskMath
+            | EditorNodeTemplate::ScopeLines => {
+                let kind = self.template.fx_kind().unwrap_or(dither_core::dither::fx::FxKind::LineTaper);
+                let mut v = self.fx;
+                let mut text = self.fx_text.clone();
+                let mut changed = false;
+                for (i, spec) in kind.params().iter().enumerate() {
+                    if kind == dither_core::dither::fx::FxKind::DitherLab && i == 0 {
+                        let names = dither_core::dither::fx::LAB_ALGOS;
+                        let n = names.len();
+                        let cur = (v[0].round().max(0.0) as usize).min(n - 1);
+                        ui.horizontal(|ui| {
+                            if ui.small_button("<").clicked() {
+                                v[0] = ((cur + n - 1) % n) as f32;
+                                changed = true;
+                            }
+                            if ui.small_button(">").clicked() {
+                                v[0] = ((cur + 1) % n) as f32;
+                                changed = true;
+                            }
+                            ui.label(egui::RichText::new(format!("{}/{}", cur + 1, n)).small().weak());
+                        });
+                        egui::ComboBox::from_id_salt(("lab_algo", node_id))
+                            .selected_text(names[cur])
+                            .show_ui(ui, |ui| {
+                                for (k, name) in names.iter().enumerate() {
+                                    if ui.selectable_label(k == cur, *name).clicked() {
+                                        v[0] = k as f32;
+                                        changed = true;
+                                    }
+                                }
+                            });
+                        continue;
+                    }
+                    let resp = if spec.int {
+                        let mut n = v[i].round() as i32;
+                        let r = ui.add(
+                            egui::DragValue::new(&mut n)
+                                .range(spec.min as i32..=spec.max as i32)
+                                .prefix(format!("{} ", spec.name)),
+                        );
+                        if r.changed() {
+                            v[i] = n as f32;
+                        }
+                        r
+                    } else {
+                        ui.add(egui::Slider::new(&mut v[i], spec.min..=spec.max).text(spec.name))
+                    };
+                    let resp = if spec.help.is_empty() { resp } else { resp.on_hover_text(spec.help) };
+                    changed |= resp.changed();
+                }
+                if kind == dither_core::dither::fx::FxKind::TextOverlay {
+                    changed |= ui
+                        .add(egui::TextEdit::multiline(&mut text).desired_rows(2).desired_width(200.0 * node_zoom(ui)))
+                        .changed();
+                }
+                if changed {
+                    responses.push(ene::NodeResponse::User(EditorResponse::SetFx(node_id, v, text)));
+                }
+            }
+
+            EditorNodeTemplate::PaletteEditor => {
+                let mut cols = self.pal_colors.clone();
+                let mut locks = self.pal_locks.clone();
+                locks.resize(cols.len(), false);
+                let (mut count, mut bits, mut live) = (self.pal_count, self.pal_bits, self.pal_live);
+                let mut changed = false;
+                let mut remove = None;
+                egui::Grid::new(("pal_grid", node_id)).show(ui, |ui| {
+                    for (i, c) in cols.iter_mut().enumerate() {
+                        let mut rgb = [c[0], c[1], c[2]];
+                        if ui.color_edit_button_rgb(&mut rgb).changed() {
+                            c[0] = rgb[0];
+                            c[1] = rgb[1];
+                            c[2] = rgb[2];
+                            changed = true;
+                        }
+                        changed |= ui.checkbox(&mut locks[i], "").on_hover_text("Lock: keep this swatch when shuffling / following the picture").changed();
+                        if ui.small_button("x").clicked() {
+                            remove = Some(i);
+                        }
+                        if i % 2 == 1 {
+                            ui.end_row();
+                        }
+                    }
+                });
+                if let Some(i) = remove {
+                    cols.remove(i);
+                    locks.remove(i);
+                    changed = true;
+                }
+                ui.horizontal(|ui| {
+                    if ui.small_button("+").on_hover_text("Add a swatch").clicked() {
+                        cols.push([0.5, 0.5, 0.5, 1.0]);
+                        locks.push(false);
+                        changed = true;
+                    }
+                    if ui.small_button("Shuffle").on_hover_text("Randomise the unlocked swatches").clicked() {
+                        responses.push(ene::NodeResponse::User(EditorResponse::PaletteAction(node_id, 0)));
+                    }
+                    if ui.small_button("Sort").on_hover_text("Dark to light").clicked() {
+                        let mut pairs: Vec<([f32; 4], bool)> = cols.iter().copied().zip(locks.iter().copied()).collect();
+                        pairs.sort_by(|a, b| {
+                            let la = 0.299 * a.0[0] + 0.587 * a.0[1] + 0.114 * a.0[2];
+                            let lb = 0.299 * b.0[0] + 0.587 * b.0[1] + 0.114 * b.0[2];
+                            la.partial_cmp(&lb).unwrap_or(std::cmp::Ordering::Equal)
+                        });
+                        cols = pairs.iter().map(|p| p.0).collect();
+                        locks = pairs.iter().map(|p| p.1).collect();
+                        changed = true;
+                    }
+                });
+                ui.horizontal(|ui| {
+                    if ui.small_button("From picture").on_hover_text("Fill unlocked swatches with the colours of the image wired in (source palette)").clicked() {
+                        responses.push(ene::NodeResponse::User(EditorResponse::PaletteAction(node_id, 1)));
+                    }
+                    if ui.small_button("Import...").on_hover_text(".hex / .gpl / .txt palette files").clicked() {
+                        responses.push(ene::NodeResponse::User(EditorResponse::PaletteAction(node_id, 2)));
+                    }
+                    if ui.small_button("Export...").clicked() {
+                        responses.push(ene::NodeResponse::User(EditorResponse::PaletteAction(node_id, 3)));
+                    }
+                });
+                egui::ComboBox::from_id_salt(("pal_preset", node_id))
+                    .selected_text("Load preset...")
+                    .show_ui(ui, |ui| {
+                        for preset in dither_core::dither::palette::PalettePreset::ALL {
+                            if ui.selectable_label(false, preset.label()).clicked() {
+                                cols = dither_core::dither::palette::builtin_palette(preset);
+                                locks = vec![false; cols.len()];
+                                changed = true;
+                            }
+                        }
+                    });
+                changed |= ui
+                    .add(egui::DragValue::new(&mut count).range(1..=64).prefix("Colours from picture "))
+                    .changed();
+                changed |= ui
+                    .add(egui::DragValue::new(&mut bits).range(1..=8).prefix("Bits per channel "))
+                    .on_hover_text("Colour depth: 8 = full, lower = coarser, more retro colours.")
+                    .changed();
+                changed |= ui
+                    .checkbox(&mut live, "Follow the picture (live)")
+                    .on_hover_text("Unlocked swatches update from the input picture every frame.")
+                    .changed();
+                if changed {
+                    responses.push(ene::NodeResponse::User(EditorResponse::SetPaletteEditor(node_id, cols, locks, count, bits, live)));
+                }
+            }
+
+            EditorNodeTemplate::ScanJitter => {
+                let (mut band, mut amount, mut flicker, mut hold, mut seed) =
+                    (self.jitter_band, self.jitter_amount, self.jitter_flicker, self.jitter_hold, self.jitter_seed);
+                let mut changed = false;
+                changed |= ui
+                    .add(egui::DragValue::new(&mut band).range(1..=400).prefix("Band "))
+                    .on_hover_text("Height of each jittering strip in pixels -- match your line spacing.")
+                    .changed();
+                changed |= ui.add(egui::Slider::new(&mut amount, 0.0..=100.0).text("shift (px)")).changed();
+                changed |= ui.add(egui::Slider::new(&mut flicker, 0.0..=1.0).text("flicker")).changed();
+                changed |= ui
+                    .add(egui::DragValue::new(&mut hold).range(1..=60).prefix("Hold "))
+                    .on_hover_text("Keep the same jitter for this many frames.")
+                    .changed();
+                changed |= ui.add(egui::DragValue::new(&mut seed).prefix("Seed ")).changed();
+                if changed {
+                    responses.push(ene::NodeResponse::User(EditorResponse::SetJitter(node_id, band, amount, flicker, hold, seed)));
+                }
+            }
+
+            EditorNodeTemplate::ShapeMask => {
+                use dither_core::dither::crossmod::MaskShape;
+                let mut shape = self.mask_shape;
+                let mut v = [self.mask_cx, self.mask_cy, self.mask_w, self.mask_h, self.mask_angle, self.mask_feather];
+                let mut invert = self.shape_invert;
+                let mut changed = false;
+                egui::ComboBox::from_id_salt(("mask_shape", node_id))
+                    .selected_text(shape.label())
+                    .show_ui(ui, |ui| {
+                        for cand in MaskShape::ALL {
+                            changed |= ui.selectable_value(&mut shape, cand, cand.label()).changed();
+                        }
+                    });
+                changed |= ui.add(egui::Slider::new(&mut v[0], 0.0..=1.0).text("centre x")).changed();
+                changed |= ui.add(egui::Slider::new(&mut v[1], 0.0..=1.0).text("centre y")).changed();
+                changed |= ui.add(egui::Slider::new(&mut v[2], 0.01..=2.0).text("width")).changed();
+                changed |= ui.add(egui::Slider::new(&mut v[3], 0.01..=2.0).text("height")).changed();
+                changed |= ui.add(egui::Slider::new(&mut v[4], -180.0..=180.0).text("angle")).changed();
+                if matches!(shape, MaskShape::Rectangle | MaskShape::Ellipse) {
+                    changed |= ui.add(egui::Slider::new(&mut v[5], 0.0..=1.0).text("soft edge")).changed();
+                }
+                changed |= ui.checkbox(&mut invert, "Invert").changed();
+                if changed {
+                    responses.push(ene::NodeResponse::User(EditorResponse::SetMask(node_id, shape, v, invert)));
+                }
+            }
+
+            EditorNodeTemplate::PaintMask => {
+                let mut brush = self.paint_brush;
+                let mut soft = self.paint_soft;
+                let mut invert = self.paint_invert;
+                let mut active = self.paint_active;
+                let mut erase = self.paint_erase;
+                let mut changed = false;
+                changed |= ui
+                    .checkbox(&mut active, "Paint on preview")
+                    .on_hover_text("While ticked and this node is selected, drag on the preview image to paint.")
+                    .changed();
+                changed |= ui.checkbox(&mut erase, "Erase").changed();
+                changed |= ui.add(egui::Slider::new(&mut brush, 0.005..=0.3).logarithmic(true).text("brush")).changed();
+                changed |= ui.add(egui::Slider::new(&mut soft, 0.0..=1.0).text("softness")).changed();
+                changed |= ui.checkbox(&mut invert, "Invert").changed();
+                if changed {
+                    responses.push(ene::NodeResponse::User(EditorResponse::SetPaint(node_id, brush, soft, invert, active, erase)));
+                }
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(format!("{} dabs", self.paint_strokes.len())).small().weak());
+                    if ui.small_button("Clear").clicked() {
+                        responses.push(ene::NodeResponse::User(EditorResponse::ClearPaint(node_id)));
+                    }
+                });
+            }
+
+            EditorNodeTemplate::PixelScript => {
+                let mut r = self.script_r.clone();
+                let mut g = self.script_g.clone();
+                let mut b = self.script_b.clone();
+                let mut changed = false;
+                let w = 190.0 * node_zoom(ui);
+                for (label, text) in [("R =", &mut r), ("G =", &mut g), ("B =", &mut b)] {
+                    ui.horizontal(|ui| {
+                        ui.label(label);
+                        changed |= ui.add(egui::TextEdit::singleline(text).code_editor().desired_width(w)).changed();
+                    });
+                }
+                let presets: [(&str, [&str; 3]); 6] = [
+                    ("Pass-through", ["r", "g", "b"]),
+                    ("Invert", ["1-r", "1-g", "1-b"]),
+                    ("Swap red/blue", ["b", "g", "r"]),
+                    ("Psychedelic", ["0.5+0.5*sin(l*12+t*6.28)", "0.5+0.5*sin(l*12+t*6.28+2.1)", "0.5+0.5*sin(l*12+t*6.28+4.2)"]),
+                    ("Thermal", ["clamp(l*3-1,0,1)", "clamp(l*3-1.5,0,1)+clamp(1-abs(l*4-1),0,1)*0.3", "clamp(1-l*2,0,1)"]),
+                    ("Scan bands", ["r*(0.6+0.4*sin(y*400))", "g*(0.6+0.4*sin(y*400))", "b*(0.6+0.4*sin(y*400))"]),
+                ];
+                egui::ComboBox::from_id_salt(("script_preset", node_id))
+                    .selected_text("Examples...")
+                    .show_ui(ui, |ui| {
+                        for (name, ex) in presets {
+                            if ui.selectable_label(false, name).clicked() {
+                                r = ex[0].to_owned();
+                                g = ex[1].to_owned();
+                                b = ex[2].to_owned();
+                                changed = true;
+                            }
+                        }
+                    });
+                if changed {
+                    responses.push(ene::NodeResponse::User(EditorResponse::SetScript(node_id, r, g, b)));
+                }
+                for src in [&self.script_r, &self.script_g, &self.script_b] {
+                    if let Err(e) = dither_core::dither::expr::CompiledExpr::compile(src) {
+                        ui.label(egui::RichText::new(format!("{src}: {e:?}")).small().color(egui::Color32::from_rgb(255, 120, 120)));
+                    }
+                }
+            }
+
+            EditorNodeTemplate::LiveInput => {
+                let mut dev = self.live_device.clone();
+                let mut w = self.live_w;
+                let mut h = self.live_h;
+                let mut fps = self.live_fps;
+                let mut changed = false;
+                let current = user_state
+                    .live_devices
+                    .iter()
+                    .find(|(i, _)| *i == dev)
+                    .map(|(i, n)| format!("[{i}] {n}"))
+                    .unwrap_or_else(|| format!("device {dev}"));
+                ui.horizontal(|ui| {
+                    egui::ComboBox::from_id_salt(("live_dev", node_id))
+                        .selected_text(current)
+                        .show_ui(ui, |ui| {
+                            for (i, n) in &user_state.live_devices {
+                                changed |= ui.selectable_value(&mut dev, i.clone(), format!("[{i}] {n}")).changed();
+                            }
+                        });
+                    if ui.small_button("Refresh").on_hover_text("List cameras and screens again.").clicked() {
+                        responses.push(ene::NodeResponse::User(EditorResponse::RefreshDevices));
+                    }
+                });
+                ui.horizontal(|ui| {
+                    changed |= ui.add(egui::DragValue::new(&mut w).range(64..=3840)).changed();
+                    ui.label("x");
+                    changed |= ui.add(egui::DragValue::new(&mut h).range(64..=2160)).changed();
+                    changed |= ui.add(egui::DragValue::new(&mut fps).range(1..=60).suffix(" fps")).changed();
+                });
+                if changed {
+                    responses.push(ene::NodeResponse::User(EditorResponse::SetLive(node_id, dev, w, h, fps)));
+                }
+                match user_state.live_status.get(&live_key(self)) {
+                    Some((true, err)) => {
+                        ui.label(egui::RichText::new(err).small().color(egui::Color32::from_rgb(255, 140, 120)));
+                    }
+                    Some((false, msg)) => {
+                        ui.label(egui::RichText::new(msg).small());
+                    }
+                    None => {}
+                }
+                if ui.small_button("Retry").on_hover_text("Restart the capture (e.g. after allowing permission).").clicked() {
+                    responses.push(ene::NodeResponse::User(EditorResponse::RetryLive(node_id)));
+                }
+                ui.label(
+                    egui::RichText::new(
+                        "Permission: macOS asks the app you launched Dither from (Dither.app, or Terminal if run from there). \
+                         If it never asked, enable it in System Settings > Privacy & Security > Camera / Screen Recording.",
+                    )
+                    .small()
+                    .weak(),
+                );
+            }
+
+            EditorNodeTemplate::Controller => {
+                let mut key = self.ctrl_key.clone();
+                if ui
+                    .add(egui::TextEdit::singleline(&mut key).hint_text("midi:cc:1:7 or osc:/fader1").desired_width(170.0 * node_zoom(ui)))
+                    .changed()
+                {
+                    responses.push(ene::NodeResponse::User(EditorResponse::SetController(node_id, key)));
+                }
+                ui.horizontal(|ui| {
+                    if ui.button("Learn").on_hover_text("Then move a knob/fader or send an OSC message.").clicked() {
+                        responses.push(ene::NodeResponse::User(EditorResponse::LearnController(node_id)));
+                    }
+                    let v = user_state.ctrl_values.get(&self.ctrl_key).copied().unwrap_or(0.0);
+                    ui.add(egui::ProgressBar::new(v).desired_width(90.0 * node_zoom(ui)).text(format!("{v:.2}")));
+                });
+                if !user_state.ctrl_info.is_empty() {
+                    ui.label(egui::RichText::new(&user_state.ctrl_info).small().weak());
+                }
+            }
+
+            EditorNodeTemplate::VideoFramePicker => {
+                let mut b = self.picker_source_b;
+                let mut rel = self.picker_relative;
+                let mut frame = self.picker_frame;
+                let mut changed = false;
+                ui.horizontal(|ui| {
+                    changed |= ui.selectable_value(&mut b, false, "Video A").changed();
+                    changed |= ui.selectable_value(&mut b, true, "Video B").changed();
+                });
+                ui.horizontal(|ui| {
+                    changed |= ui.selectable_value(&mut rel, false, "Fixed frame").changed();
+                    changed |= ui.selectable_value(&mut rel, true, "Offset from now").changed();
+                });
+                if rel {
+                    changed |= ui
+                        .add(egui::DragValue::new(&mut frame).range(-10_000..=10_000).prefix("offset "))
+                        .on_hover_text("-10 = the frame ten frames before the current one.")
+                        .changed();
+                } else {
+                    ui.horizontal(|ui| {
+                        changed |= ui.add(egui::DragValue::new(&mut frame).range(0..=1_000_000).prefix("frame ")).changed();
+                        if ui.small_button("Use current").clicked() {
+                            responses.push(ene::NodeResponse::User(EditorResponse::SetPickerHere(node_id)));
+                        }
+                    });
+                }
+                if changed {
+                    responses.push(ene::NodeResponse::User(EditorResponse::SetPicker(node_id, b, rel, frame)));
+                }
+            }
+
+            EditorNodeTemplate::VideoFrameInB => {
+                if ui.button("Load Video B...").clicked() {
+                    responses.push(ene::NodeResponse::User(EditorResponse::LoadVideoFromNode(true)));
+                }
+                ui.label(
+                    egui::RichText::new("Outputs the current frame of the SECOND video (load it with \"Load Video B\").")
+                        .small()
+                        .weak(),
+                );
+            }
+
+            EditorNodeTemplate::ContourLines => {
+                let mut bands = self.contour_bands;
+                let mut thickness = self.contour_thickness;
+                let mut invert = self.contour_invert;
+                let mut changed = false;
+                ui.horizontal(|ui| {
+                    ui.label("Bands");
+                    changed |= ui.add(egui::DragValue::new(&mut bands).range(2..=64)).changed();
+                    ui.label("Thickness");
+                    changed |= ui.add(egui::DragValue::new(&mut thickness).range(1..=8)).changed();
+                });
+                changed |= ui.checkbox(&mut invert, "Invert (lines/fill)").changed();
+                if changed {
+                    responses.push(ene::NodeResponse::User(EditorResponse::SetContourLines(
+                        node_id, bands, thickness, invert,
+                    )));
+                }
+            }
+
+            EditorNodeTemplate::Halftone => {
+                let mut cell = self.halftone_cell;
+                let mut angle = self.halftone_angle;
+                let mut invert = self.halftone_invert;
+                let mut shape = self.halftone_shape;
+                let mut changed = false;
+                ui.horizontal(|ui| {
+                    ui.label("Cell");
+                    changed |= ui.add(egui::DragValue::new(&mut cell).range(2..=64)).changed();
+                });
+                changed |= ui.add(egui::Slider::new(&mut angle, 0.0..=90.0).text("angle")).changed();
+                egui::ComboBox::from_id_salt(("halftone_shape", node_id))
+                    .selected_text(shape.label())
+                    .show_ui(ui, |ui| {
+                        for cand in dither_core::dither::effects::HalftoneShape::ALL {
+                            changed |= ui.selectable_value(&mut shape, cand, cand.label()).changed();
+                        }
+                    });
+                changed |= ui.checkbox(&mut invert, "Invert").changed();
+                if changed {
+                    responses.push(ene::NodeResponse::User(EditorResponse::SetHalftone(
+                        node_id, cell, angle, shape, invert,
+                    )));
+                }
+            }
+
+            EditorNodeTemplate::ToneCurve => {
+                let mut channel = self.tone_channel;
+                egui::ComboBox::from_id_salt(("tone_channel", node_id))
+                    .selected_text(channel.label())
+                    .show_ui(ui, |ui| {
+                        for cand in dither_core::dither::effects::ToneChannel::ALL {
+                            if ui.selectable_value(&mut channel, cand, cand.label()).changed() {
+                                responses.push(ene::NodeResponse::User(EditorResponse::SetToneChannel(node_id, cand)));
+                            }
+                        }
+                    });
+                let mut points = self.tone_curve_points.clone();
+                let (changed, commit) = curve_editor_ui(ui, &mut points);
+                if changed {
+                    responses.push(ene::NodeResponse::User(EditorResponse::SetToneCurve(node_id, points, commit)));
+                }
+            }
+
+            EditorNodeTemplate::PolarCoords => {
+                let mut to_polar = self.polar_to_polar;
+                let mut cx = self.warp_cx;
+                let mut cy = self.warp_cy;
+                let mut changed = false;
+                ui.horizontal(|ui| {
+                    if ui.selectable_label(to_polar, "Rect->Polar").clicked() {
+                        to_polar = true;
+                    }
+                    if ui.selectable_label(!to_polar, "Polar->Rect").clicked() {
+                        to_polar = false;
+                    }
+                });
+                changed |= to_polar != self.polar_to_polar;
+                ui.horizontal(|ui| {
+                    ui.label("Center");
+                    changed |= ui.add(egui::Slider::new(&mut cx, 0.0..=1.0).text("x")).changed();
+                    changed |= ui.add(egui::Slider::new(&mut cy, 0.0..=1.0).text("y")).changed();
+                });
+                if changed {
+                    responses.push(ene::NodeResponse::User(EditorResponse::SetPolar(node_id, to_polar, cx, cy)));
+                }
+            }
+
+            EditorNodeTemplate::Kaleidoscope => {
+                let mut segments = self.kaleido_segments;
+                let mut angle = self.kaleido_angle;
+                let mut cx = self.warp_cx;
+                let mut cy = self.warp_cy;
+                let mut changed = false;
+                changed |= ui.add(egui::DragValue::new(&mut segments).range(1..=64).prefix("Segments ")).changed();
+                changed |= ui.add(egui::Slider::new(&mut angle, 0.0..=360.0).text("angle")).changed();
+                ui.horizontal(|ui| {
+                    ui.label("Center");
+                    changed |= ui.add(egui::Slider::new(&mut cx, 0.0..=1.0).text("x")).changed();
+                    changed |= ui.add(egui::Slider::new(&mut cy, 0.0..=1.0).text("y")).changed();
+                });
+                if changed {
+                    responses.push(ene::NodeResponse::User(EditorResponse::SetKaleidoscope(node_id, segments, angle, cx, cy)));
+                }
+            }
+
+            EditorNodeTemplate::Twirl => {
+                let mut strength = self.twirl_strength;
+                let mut radius = self.twirl_radius;
+                let mut cx = self.warp_cx;
+                let mut cy = self.warp_cy;
+                let mut changed = false;
+                changed |= ui.add(egui::Slider::new(&mut strength, -720.0..=720.0).text("strength (deg)")).changed();
+                changed |= ui.add(egui::Slider::new(&mut radius, 0.05..=1.5).text("radius")).changed();
+                ui.horizontal(|ui| {
+                    ui.label("Center");
+                    changed |= ui.add(egui::Slider::new(&mut cx, 0.0..=1.0).text("x")).changed();
+                    changed |= ui.add(egui::Slider::new(&mut cy, 0.0..=1.0).text("y")).changed();
+                });
+                if changed {
+                    responses.push(ene::NodeResponse::User(EditorResponse::SetTwirl(node_id, strength, radius, cx, cy)));
+                }
+            }
+
+            EditorNodeTemplate::TemporalNoise => {
+                let mut width = self.gen_width;
+                let mut height = self.gen_height;
+                let mut scale = self.temporal_scale;
+                let mut speed = self.temporal_speed;
+                let mut seed = self.temporal_seed;
+                let mut changed = false;
+                ui.horizontal(|ui| {
+                    ui.label("Size");
+                    changed |= ui.add(egui::DragValue::new(&mut width).range(1..=4096)).changed();
+                    changed |= ui.add(egui::DragValue::new(&mut height).range(1..=4096)).changed();
+                });
+                changed |= ui.add(egui::DragValue::new(&mut scale).range(1..=256).prefix("Scale ")).changed();
+                changed |= ui.add(egui::Slider::new(&mut speed, 0.0..=8.0).text("speed")).changed();
+                changed |= ui.add(egui::DragValue::new(&mut seed).prefix("Seed ")).changed();
+                if changed {
+                    responses.push(ene::NodeResponse::User(EditorResponse::SetTemporalNoise(node_id, width, height, scale, seed, speed)));
+                }
+                let names = dither_core::dither::effects::TEMPORAL_PATTERNS;
+                let cur = (self.temporal_pattern as usize).min(names.len() - 1);
+                egui::ComboBox::from_id_salt(("temporal_pattern", node_id))
+                    .selected_text(names[cur])
+                    .show_ui(ui, |ui| {
+                        for (k, name) in names.iter().enumerate() {
+                            if ui.selectable_label(k == cur, *name).clicked() {
+                                responses.push(ene::NodeResponse::User(EditorResponse::SetTemporalPattern(node_id, k as u32)));
+                            }
+                        }
+                    });
+                ui.label(egui::RichText::new("Animates over the video (scrub/render to see motion).").small().weak());
+            }
+
+            EditorNodeTemplate::AudioReactive => {
+                let name = self
+                    .audio_path
+                    .as_ref()
+                    .and_then(|p| p.file_name())
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "(no audio loaded)".to_owned());
+                ui.label(name);
+                if ui.button("Load Audio...").clicked() {
+                    responses.push(ene::NodeResponse::User(EditorResponse::LoadAudio(node_id)));
+                }
+                let mut band = self.audio_band;
+                let mut gain = self.audio_gain;
+                let mut smooth = self.audio_smooth;
+                let mut floor = self.audio_floor;
+                let mut for_export = self.audio_for_export;
+                let mut changed = false;
+                egui::ComboBox::from_id_salt(("audio_band", node_id))
+                    .selected_text(band.label())
+                    .show_ui(ui, |ui| {
+                        for cand in dither_core::dither::audio::AudioBand::ALL {
+                            changed |= ui.selectable_value(&mut band, cand, cand.label()).changed();
+                        }
+                    });
+                changed |= ui.add(egui::Slider::new(&mut gain, 0.0..=4.0).text("gain")).changed();
+                changed |= ui.add(egui::Slider::new(&mut smooth, 0.0..=1.0).text("smoothing")).changed();
+                changed |= ui.add(egui::Slider::new(&mut floor, 0.0..=1.0).text("floor")).changed();
+                changed |= ui
+                    .checkbox(&mut for_export, "Soundtrack")
+                    .on_hover_text("Use this audio as the soundtrack of rendered videos/animations.")
+                    .changed();
+                if changed {
+                    responses.push(ene::NodeResponse::User(EditorResponse::SetAudio(
+                        node_id, band, gain, smooth, floor, for_export,
+                    )));
+                }
+                // Envelope preview of the chosen band across the file.
+                if let Some(env) = &self.audio_env {
+                    let data = env.band(band);
+                    let (rect, _) = ui.allocate_exact_size(egui::vec2(220.0, 40.0) * node_zoom(ui), egui::Sense::hover());
+                    let painter = ui.painter_at(rect);
+                    painter.rect_filled(rect, egui::CornerRadius::same(2), egui::Color32::from_gray(20));
+                    if !data.is_empty() {
+                        let cols = 220usize;
+                        let pts: Vec<egui::Pos2> = (0..cols)
+                            .map(|c| {
+                                let a = c * data.len() / cols;
+                                let b = ((c + 1) * data.len() / cols).max(a + 1).min(data.len());
+                                let peak = data[a..b].iter().copied().fold(0.0f32, f32::max);
+                                let v = (peak * gain).clamp(0.0, 1.0);
+                                egui::pos2(rect.left() + c as f32 * rect.width() / cols as f32, rect.bottom() - v * (rect.height() - 2.0))
+                            })
+                            .collect();
+                        painter.add(egui::Shape::line(pts, egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(120, 220, 160))));
+                    }
+                    ui.label(egui::RichText::new(format!("{:.1}s analyzed", env.duration)).small().weak());
+                }
+            }
+
+            EditorNodeTemplate::ApplyLut => {
+                let name = self
+                    .lut_path
+                    .as_ref()
+                    .and_then(|p| p.file_name())
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "(no LUT loaded)".to_owned());
+                ui.label(name);
+                if let Some(l) = &self.lut {
+                    ui.label(
+                        egui::RichText::new(format!("{} LUT, size {}", if l.is_3d { "3D" } else { "1D" }, l.size))
+                            .small()
+                            .weak(),
+                    );
+                }
+                if ui.button("Load LUT...").clicked() {
+                    responses.push(ene::NodeResponse::User(EditorResponse::LoadLut(node_id)));
+                }
+                let mut mix = self.lut_mix;
+                if ui.add(egui::Slider::new(&mut mix, 0.0..=1.0).text("mix")).changed() {
+                    responses.push(ene::NodeResponse::User(EditorResponse::SetLutMix(node_id, mix)));
+                }
+            }
+
+            EditorNodeTemplate::Noise => {
+                let mut width = self.gen_width;
+                let mut height = self.gen_height;
+                let mut kind = self.noise_kind;
+                let mut scale = self.noise_scale;
+                let mut octaves = self.noise_octaves;
+                let mut seed = self.noise_gen_seed;
+                let mut speed = self.noise_speed;
+                let mut changed = false;
+                egui::ComboBox::from_id_salt(("noise_kind", node_id))
+                    .selected_text(kind.label())
+                    .show_ui(ui, |ui| {
+                        for cand in dither_core::dither::effects::NoiseKind::ALL {
+                            changed |= ui.selectable_value(&mut kind, cand, cand.label()).changed();
+                        }
+                    });
+                ui.horizontal(|ui| {
+                    ui.label("Size");
+                    changed |= ui.add(egui::DragValue::new(&mut width).range(1..=4096)).changed();
+                    changed |= ui.add(egui::DragValue::new(&mut height).range(1..=4096)).changed();
+                });
+                changed |= ui.add(egui::DragValue::new(&mut scale).range(1..=1024).prefix("Scale ")).changed();
+                if matches!(
+                    kind,
+                    dither_core::dither::effects::NoiseKind::Perlin | dither_core::dither::effects::NoiseKind::Ridged
+                ) {
+                    changed |= ui.add(egui::Slider::new(&mut octaves, 1..=8).text("octaves")).changed();
+                }
+                changed |= ui.add(egui::Slider::new(&mut speed, 0.0..=8.0).text("speed")).changed();
+                changed |= ui.add(egui::DragValue::new(&mut seed).prefix("Seed ")).changed();
+                if changed {
+                    responses.push(ene::NodeResponse::User(EditorResponse::SetNoise(
+                        node_id, width, height, kind, scale, octaves, seed, speed,
+                    )));
+                }
+            }
+
+            EditorNodeTemplate::ColorRamp => {
+                let mut stops = self.ramp_stops.clone();
+                let (changed, commit) = gradient_editor_ui(ui, &mut stops);
+                if changed {
+                    responses.push(ene::NodeResponse::User(EditorResponse::SetRampStops(node_id, stops, commit)));
+                }
+            }
+
+            EditorNodeTemplate::Feedback => {
+                let mut decay = self.feedback_decay;
+                let mut mode = self.feedback_mode;
+                let mut changed = false;
+                changed |= ui.add(egui::Slider::new(&mut decay, 0.0..=0.99).text("decay")).changed();
+                egui::ComboBox::from_id_salt(("feedback_mode", node_id))
+                    .selected_text(mode.label())
+                    .show_ui(ui, |ui| {
+                        for cand in dither_core::dither::effects::FeedbackMode::ALL {
+                            changed |= ui.selectable_value(&mut mode, cand, cand.label()).changed();
+                        }
+                    });
+                if changed {
+                    responses.push(ene::NodeResponse::User(EditorResponse::SetFeedback(node_id, decay, mode)));
+                }
+                if ui.button("Reset trail").clicked() {
+                    responses.push(ene::NodeResponse::User(EditorResponse::ResetFeedback(node_id)));
+                }
+            }
+
+            EditorNodeTemplate::ChromaticAberration => {
+                let mut amount = self.chroma_amount;
+                if ui.add(egui::Slider::new(&mut amount, 0.0..=20.0).text("amount")).changed() {
+                    responses.push(ene::NodeResponse::User(EditorResponse::SetChromaticAberration(node_id, amount)));
+                }
+            }
+
+            EditorNodeTemplate::Bloom => {
+                let mut threshold = self.bloom_threshold;
+                let mut radius = self.blur_radius;
+                let mut intensity = self.bloom_intensity;
+                let mut changed = false;
+                changed |= ui.add(egui::Slider::new(&mut threshold, 0.0..=1.0).text("threshold")).changed();
+                ui.horizontal(|ui| {
+                    ui.label("Radius");
+                    changed |= ui.add(egui::DragValue::new(&mut radius).range(1..=64)).changed();
+                });
+                changed |= ui.add(egui::Slider::new(&mut intensity, 0.0..=3.0).text("intensity")).changed();
+                if changed {
+                    responses.push(ene::NodeResponse::User(EditorResponse::SetBloom(
+                        node_id, threshold, radius, intensity,
+                    )));
+                }
+            }
+
+            EditorNodeTemplate::ExtractChannel => {
+                let mut kind = self.channel_kind;
+                egui::ComboBox::from_id_salt(("channel_kind", node_id))
+                    .selected_text(kind.label())
+                    .show_ui(ui, |ui| {
+                        for candidate in dither_core::dither::effects::ChannelKind::ALL {
+                            if ui.selectable_value(&mut kind, candidate, candidate.label()).changed() {
+                                responses.push(ene::NodeResponse::User(EditorResponse::SetExtractChannel(node_id, candidate)));
+                            }
+                        }
+                    });
+            }
+
+            EditorNodeTemplate::CombineChannels => {
+                let mut mode = self.join_mode;
+                egui::ComboBox::from_id_salt(("join_mode", node_id))
+                    .selected_text(mode.label())
+                    .show_ui(ui, |ui| {
+                        for candidate in dither_core::dither::effects::JoinMode::ALL {
+                            if ui.selectable_value(&mut mode, candidate, candidate.label()).changed() {
+                                responses.push(ene::NodeResponse::User(EditorResponse::SetCombineChannels(node_id, candidate)));
+                            }
+                        }
+                    });
+                ui.label(egui::RichText::new("a,b,c -> R/G/B or H/S/V").small().weak());
+            }
+
+            EditorNodeTemplate::BuiltinPalette => {
+                let mut preset = self.palette_preset;
+                egui::ComboBox::from_id_salt(("palette_preset", node_id))
+                    .selected_text(preset.label())
+                    .show_ui(ui, |ui| {
+                        for candidate in dither_core::dither::palette::PalettePreset::ALL {
+                            if ui.selectable_value(&mut preset, candidate, candidate.label()).changed() {
+                                responses.push(ene::NodeResponse::User(EditorResponse::SetBuiltinPalette(node_id, candidate)));
+                            }
+                        }
+                    });
+                ui.label(egui::RichText::new("-> Palette Quantize / Palette Dither").small().weak());
+            }
+
+            EditorNodeTemplate::CmykHalftone => {
+                let mut cell = self.cmyk_cell;
+                if ui.add(egui::DragValue::new(&mut cell).range(2..=64).prefix("Cell ")).changed() {
+                    responses.push(ene::NodeResponse::User(EditorResponse::SetCmykHalftone(node_id, cell)));
+                }
+            }
+
+            EditorNodeTemplate::RiemersmaDither => {
+                ui.label(egui::RichText::new("Hilbert-curve error diffusion. No params.").small().weak());
+            }
+
+            EditorNodeTemplate::FlowField => {
+                let mut spacing = self.flow_spacing;
+                let mut length = self.flow_length;
+                let mut invert = self.flow_invert;
+                let mut changed = false;
+                changed |= ui.add(egui::DragValue::new(&mut spacing).range(2..=64).prefix("Spacing ")).changed();
+                changed |= ui.add(egui::DragValue::new(&mut length).speed(0.2).range(1.0..=40.0).prefix("Length ")).changed();
+                changed |= ui.checkbox(&mut invert, "Invert").changed();
+                if changed {
+                    responses.push(ene::NodeResponse::User(EditorResponse::SetFlowField(node_id, spacing, length, invert)));
+                }
+            }
+
+            EditorNodeTemplate::AsciiDither => {
+                let mut cell = self.ascii_cell;
+                let mut invert = self.ascii_invert;
+                let mut changed = false;
+                changed |= ui.add(egui::DragValue::new(&mut cell).range(4..=32).prefix("Cell ")).changed();
+                changed |= ui.checkbox(&mut invert, "Invert").changed();
+                if changed {
+                    responses.push(ene::NodeResponse::User(EditorResponse::SetAsciiDither(node_id, cell, invert)));
+                }
+            }
+
+            EditorNodeTemplate::GradientMap => {
+                ui.label(egui::RichText::new("luma -> palette ramp").small().weak());
+            }
+
+            EditorNodeTemplate::JpegGlitch => {
+                let mut quality = self.jpeg_quality;
+                let mut shift = self.jpeg_block_shift;
+                let mut corruption = self.jpeg_corruption;
+                let mut seed = self.jpeg_seed;
+                let mut changed = false;
+                changed |= ui.add(egui::Slider::new(&mut quality, 0.0..=1.0).text("Quality")).changed();
+                changed |= ui.add(egui::Slider::new(&mut corruption, 0.0..=1.0).text("Corruption")).changed();
+                changed |= ui.add(egui::DragValue::new(&mut shift).range(0..=64).prefix("Shift ")).changed();
+                changed |= ui.add(egui::DragValue::new(&mut seed).prefix("Seed ")).changed();
+                if changed {
+                    responses.push(ene::NodeResponse::User(EditorResponse::SetJpegGlitch(node_id, quality, shift, corruption, seed)));
+                }
+            }
+
+            EditorNodeTemplate::LineContour => {
+                let mut spacing = self.line_spacing;
+                let mut thickness = self.line_thickness;
+                let mut amount = self.line_amount;
+                let mut vertical = self.line_vertical;
+                let mut invert = self.line_invert;
+                let mut dot = self.line_dot_spacing;
+                let mut changed = false;
+                changed |= ui.add(egui::DragValue::new(&mut spacing).range(2..=128).prefix("Spacing ")).changed();
+                changed |= ui.add(egui::DragValue::new(&mut thickness).range(1..=64).prefix("Thickness ")).changed();
+                changed |= ui.add(egui::Slider::new(&mut amount, 0.0..=200.0).text("Deform")).changed();
+                changed |= ui.add(egui::DragValue::new(&mut dot).range(0..=64).prefix("Dot gap ")).changed();
+                changed |= ui.checkbox(&mut vertical, "Vertical").changed();
+                changed |= ui.checkbox(&mut invert, "Invert").changed();
+                ui.label(egui::RichText::new("Dot gap 0 = solid lines").small().weak());
+                if changed {
+                    responses.push(ene::NodeResponse::User(EditorResponse::SetLineContour(node_id, spacing, thickness, amount, vertical, invert, dot)));
+                }
+                ui.label(egui::RichText::new("Line noise").small().strong());
+                let mut nv = [self.line_noise_amount, self.line_noise_length, self.line_noise_speed, self.line_noise_spike];
+                let mut nseed = self.line_noise_seed;
+                let mut nchanged = false;
+                nchanged |= ui
+                    .add(egui::Slider::new(&mut nv[0], 0.0..=150.0).text("wobble (px)"))
+                    .on_hover_text("Animated bumps that push each line sideways while it stays a smooth line. 0 = off.")
+                    .changed();
+                if nv[0] > 0.0 {
+                    nchanged |= ui
+                        .add(egui::Slider::new(&mut nv[1], 4.0..=600.0).logarithmic(true).text("bump length"))
+                        .on_hover_text("How long each bump is along the line, in pixels.")
+                        .changed();
+                    nchanged |= ui
+                        .add(egui::Slider::new(&mut nv[3], 0.0..=1.0).text("spikiness"))
+                        .on_hover_text("0 = gentle waves everywhere; 1 = mostly straight with occasional sharp peaks.")
+                        .changed();
+                    nchanged |= ui.add(egui::Slider::new(&mut nv[2], 0.0..=30.0).text("speed")).changed();
+                    nchanged |= ui.add(egui::DragValue::new(&mut nseed).prefix("Seed ")).changed();
+                }
+                if nchanged {
+                    responses.push(ene::NodeResponse::User(EditorResponse::SetLineNoise(node_id, nv, nseed)));
+                }
+            }
+
+            EditorNodeTemplate::Switch => {
+                let mut use_b = self.switch_use_b;
+                ui.horizontal(|ui| {
+                    if ui.selectable_label(!use_b, "A").clicked() {
+                        use_b = false;
+                    }
+                    if ui.selectable_label(use_b, "B").clicked() {
+                        use_b = true;
+                    }
+                });
+                if use_b != self.switch_use_b {
+                    responses.push(ene::NodeResponse::User(EditorResponse::SetSwitch(node_id, use_b)));
+                }
+                ui.label(egui::RichText::new(if use_b { "passing B" } else { "passing A" }).small().weak());
+            }
+
+            EditorNodeTemplate::Curve => {
+                let mut points = self.curve_points.clone();
+                let (changed, commit) = curve_editor_ui(ui, &mut points);
+                if changed {
+                    responses.push(ene::NodeResponse::User(EditorResponse::SetCurve(node_id, points, commit)));
                 }
             }
 
@@ -2318,6 +4830,7 @@ impl ene::NodeDataTrait for EditorNodeData {
                 {
                     responses.push(ene::NodeResponse::User(EditorResponse::SetBlur(node_id, radius)));
                 }
+                modulation_drawer_ui(self.show_modulation, ui, node_id, &[("radius (per-time)", "mod_radius")], &mut responses);
             }
 
             EditorNodeTemplate::Sharpen => {
@@ -2633,7 +5146,7 @@ impl ene::NodeDataTrait for EditorNodeData {
                 );
                 let response = ui.add(
                     egui::TextEdit::singleline(&mut expression)
-                        .desired_width(220.0)
+                        .desired_width(220.0 * node_zoom(ui))
                         .hint_text("e.g. (sin(x*20)+cos(y*20))*0.5+0.5"),
                 );
                 changed |= response.changed();
@@ -2736,6 +5249,14 @@ impl ene::NodeDataTrait for EditorNodeData {
                         node_id, cells_w, cells_h,
                     )));
                 }
+                let mut eq = self.pattern_equalize;
+                if ui
+                    .checkbox(&mut eq, "Equalize thresholds")
+                    .on_hover_text("Spread the cell values evenly from dark to light, so any image makes a dither screen with correct tones.")
+                    .changed()
+                {
+                    responses.push(ene::NodeResponse::User(EditorResponse::SetPatternEqualize(node_id, eq)));
+                }
             }
 
             EditorNodeTemplate::Number => {
@@ -2777,6 +5298,7 @@ impl ene::NodeTemplateTrait for EditorNodeTemplate {
     fn user_data(&self, _user_state: &mut EditorUserState) -> EditorNodeData {
         EditorNodeData {
             template: *self,
+            uid: next_node_uid(),
             image: None,
             image_path: None,
             gif_frames: None,
@@ -2891,6 +5413,180 @@ impl ene::NodeTemplateTrait for EditorNodeTemplate {
             mod_b_const: 1.0,
             mod_mix: 1.0,
             show_modulation: false,
+            curve_points: vec![(0.0, 0.0), (1.0, 1.0)],
+            contour_bands: 6,
+            contour_thickness: 1,
+            contour_invert: false,
+            halftone_cell: 6,
+            halftone_angle: 45.0,
+            halftone_invert: false,
+            chroma_amount: 2.0,
+            bloom_threshold: 0.7,
+            bloom_intensity: 1.0,
+            channel_kind: dither_core::dither::effects::ChannelKind::Luma,
+            join_mode: dither_core::dither::effects::JoinMode::Rgb,
+            palette_preset: dither_core::dither::palette::PalettePreset::GameBoy,
+            cmyk_cell: 6,
+            error_serpentine: false,
+            flow_spacing: 6,
+            flow_length: 8.0,
+            flow_invert: false,
+            ascii_cell: 8,
+            ascii_invert: false,
+            jpeg_quality: 0.3,
+            jpeg_block_shift: 0,
+            jpeg_corruption: 0.0,
+            jpeg_seed: 1,
+            line_spacing: 10,
+            line_thickness: 2,
+            line_amount: 40.0,
+            line_vertical: false,
+            line_invert: false,
+            line_dot_spacing: 0,
+            line_noise_amount: 0.0,
+            line_noise_length: 60.0,
+            line_noise_speed: 6.0,
+            line_noise_spike: 0.6,
+            line_noise_seed: 1,
+            bypassed: false,
+            effect_mask_invert: false,
+            effect_mask_feather: 0.0,
+            effect_mask_amount: 1.0,
+            switch_use_b: false,
+            tone_curve_points: vec![(0.0, 0.0), (1.0, 1.0)],
+            tone_channel: dither_core::dither::effects::ToneChannel::Rgb,
+            halftone_shape: dither_core::dither::effects::HalftoneShape::Dot,
+            warp_cx: 0.5,
+            warp_cy: 0.5,
+            polar_to_polar: true,
+            kaleido_segments: 6,
+            kaleido_angle: 0.0,
+            twirl_strength: 120.0,
+            twirl_radius: 0.8,
+            temporal_scale: 24,
+            temporal_seed: 1,
+            temporal_speed: 1.0,
+            feedback_decay: 0.85,
+            feedback_mode: dither_core::dither::effects::FeedbackMode::Lighten,
+            feedback_prev: None,
+            mosh_block: if *self == EditorNodeTemplate::MotionSmear { 8 } else { 16 },
+            mosh_search: if *self == EditorNodeTemplate::MotionSmear { 12 } else { 8 },
+            mosh_amplify: 1.0,
+            mosh_residual: 0.0,
+            mosh_heal: 0.0,
+            mosh_start: 0,
+            mosh_refresh: 0,
+            mosh_prev: None,
+            mosh_held: None,
+            mosh_pair: None,
+            mosh_capture: Default::default(),
+            modmix_mode: dither_core::dither::crossmod::MixMode::Normal,
+            modmix_amount: 1.0,
+            modmix_invert: false,
+            sig_op: dither_core::dither::crossmod::SignalOp::Ring,
+            sig_depth: 1.0,
+            sig_freq: 4.0,
+            sig_angle: 0.0,
+            xfer_mode: dither_core::dither::crossmod::TransferMode::ColorStats,
+            xfer_amount: 1.0,
+            xfer_radius: 4,
+            lfo_shape: dither_core::dither::signals::LfoShape::Sine,
+            lfo_rate: 1.0,
+            lfo_phase: 0.0,
+            lfo_duty: 0.5,
+            lfo_min: 0.0,
+            lfo_max: 1.0,
+            lfo_seed: 1,
+            beat_sensitivity: 0.5,
+            beat_min_gap: 0.15,
+            beat_use_bpm: false,
+            beat_bpm: 120.0,
+            beat_attack: 0.01,
+            beat_decay: 0.25,
+            stats_kind: dither_core::dither::signals::StatKind::Brightness,
+            stats_gain: 1.0,
+            stats_invert: false,
+            slit_mode: dither_core::dither::tape::SlitMode::Down,
+            slit_depth: 30,
+            slit_block: 32,
+            slit_smooth: true,
+            slit_history: Vec::new(),
+            vhs_bleed: 4.0,
+            vhs_tracking: 0.3,
+            vhs_noise: 0.3,
+            vhs_wobble: 0.5,
+            vhs_fade: 0.3,
+            vhs_seed: 1,
+            pattern_equalize: true,
+            group_project: None,
+            group_name: "Group".to_owned(),
+            group_knobs: [0.5; 4],
+            knob_index: 0,
+            knob_value: 0.5,
+            drivers: Vec::new(),
+            picker_source_b: false,
+            picker_relative: false,
+            picker_frame: 0,
+            video_trim_start: 0.0,
+            video_trim_end: 0.0,
+            mask_shape: dither_core::dither::crossmod::MaskShape::Ellipse,
+            mask_cx: 0.5,
+            mask_cy: 0.5,
+            mask_w: 0.6,
+            mask_h: 0.6,
+            mask_angle: 0.0,
+            mask_feather: 0.1,
+            shape_invert: false,
+            paint_strokes: Vec::new(),
+            paint_soft: 0.1,
+            paint_brush: 0.04,
+            paint_invert: false,
+            paint_active: false,
+            paint_erase: false,
+            script_r: "r".to_owned(),
+            script_g: "g".to_owned(),
+            script_b: "b".to_owned(),
+            live_device: "0".to_owned(),
+            live_w: 960,
+            live_h: 540,
+            live_fps: 30,
+            ctrl_key: String::new(),
+            jitter_band: 8,
+            jitter_amount: 6.0,
+            jitter_flicker: 0.3,
+            jitter_hold: 1,
+            jitter_seed: 1,
+            fx: self.fx_kind().map(|k| k.defaults()).unwrap_or([0.0; 8]),
+            fx_text: "SUBJECT: UNKNOWN\nSCAN 117".to_owned(),
+            pal_colors: vec![
+                [0.06, 0.22, 0.06, 1.0],
+                [0.19, 0.38, 0.19, 1.0],
+                [0.55, 0.67, 0.06, 1.0],
+                [0.61, 0.74, 0.06, 1.0],
+            ],
+            pal_locks: vec![false; 4],
+            pal_count: 8,
+            pal_bits: 8,
+            pal_live: false,
+            rand_locks: Vec::new(),
+            collapsed: false,
+            temporal_pattern: 0,
+            noise_kind: dither_core::dither::effects::NoiseKind::Perlin,
+            noise_scale: 48,
+            noise_octaves: 4,
+            noise_gen_seed: 1,
+            noise_speed: 1.0,
+            ramp_stops: default_ramp_stops(),
+            lut_path: None,
+            lut: None,
+            lut_mix: 1.0,
+            audio_path: None,
+            audio_env: None,
+            audio_band: dither_core::dither::audio::AudioBand::Level,
+            audio_gain: 1.0,
+            audio_smooth: 0.2,
+            audio_floor: 0.0,
+            audio_for_export: true,
         }
     }
 
@@ -3148,7 +5844,10 @@ impl ene::NodeTemplateTrait for EditorNodeTemplate {
                 );
                 graph.add_output_param(node_id, "image".to_owned(), EditorDataType::Image);
             }
-            EditorNodeTemplate::PinchBulge | EditorNodeTemplate::Ripple => {
+            EditorNodeTemplate::PinchBulge
+            | EditorNodeTemplate::Ripple
+            | EditorNodeTemplate::LineContour
+            | EditorNodeTemplate::Twirl => {
                 graph.add_input_param(
                     node_id,
                     "image".to_owned(),
@@ -3188,6 +5887,79 @@ impl ene::NodeTemplateTrait for EditorNodeTemplate {
                 );
                 graph.add_output_param(node_id, "out_a".to_owned(), EditorDataType::Image);
                 graph.add_output_param(node_id, "out_b".to_owned(), EditorDataType::Image);
+            }
+            EditorNodeTemplate::Switch => {
+                for port in ["a", "b"] {
+                    graph.add_input_param(
+                        node_id,
+                        port.to_owned(),
+                        EditorDataType::Image,
+                        EditorValueType::Image,
+                        ene::InputParamKind::ConnectionOnly,
+                        true,
+                    );
+                }
+                graph.add_output_param(node_id, "image".to_owned(), EditorDataType::Image);
+            }
+            EditorNodeTemplate::Datamosh
+            | EditorNodeTemplate::DatamoshTransition
+            | EditorNodeTemplate::MotionSmear
+            | EditorNodeTemplate::DatamoshBloom
+            | EditorNodeTemplate::MotionTransfer
+            | EditorNodeTemplate::ModMix
+            | EditorNodeTemplate::SignalMod
+            | EditorNodeTemplate::Transfer
+            | EditorNodeTemplate::Lfo
+            | EditorNodeTemplate::BeatPulse
+            | EditorNodeTemplate::ImageStats
+            | EditorNodeTemplate::TimeDisplace
+            | EditorNodeTemplate::Vhs
+            | EditorNodeTemplate::Group
+            | EditorNodeTemplate::GroupInputA
+            | EditorNodeTemplate::GroupInputB
+            | EditorNodeTemplate::GroupOutput
+            | EditorNodeTemplate::GroupKnob
+            | EditorNodeTemplate::ShapeMask
+            | EditorNodeTemplate::PaintMask
+            | EditorNodeTemplate::PixelScript
+            | EditorNodeTemplate::Controller
+            | EditorNodeTemplate::ScanJitter
+            | EditorNodeTemplate::LineTaper
+            | EditorNodeTemplate::ParticleScatter
+            | EditorNodeTemplate::EdgeTraceLines
+            | EditorNodeTemplate::ChromaticLineSplit
+            | EditorNodeTemplate::Afterglow
+            | EditorNodeTemplate::DepthFromImage
+            | EditorNodeTemplate::SubjectIsolation
+            | EditorNodeTemplate::GlowStreaks
+            | EditorNodeTemplate::TextOverlay
+            | EditorNodeTemplate::HalftoneLines
+            | EditorNodeTemplate::DitherLab
+            | EditorNodeTemplate::ReactionDiffusion
+            | EditorNodeTemplate::CellularAutomata
+            | EditorNodeTemplate::ParticleFlow
+            | EditorNodeTemplate::CoherentDiffusion
+            | EditorNodeTemplate::ScopeLines
+            | EditorNodeTemplate::MaskMerge
+            | EditorNodeTemplate::KeyMask
+            | EditorNodeTemplate::MaskMath
+            | EditorNodeTemplate::PaletteEditor => {
+                for &port in self.ports().0 {
+                    let (dt, vt) = if port == "modulation" || port == "trigger" {
+                        (EditorDataType::Modulation, EditorValueType::Modulation)
+                    } else {
+                        (EditorDataType::Image, EditorValueType::Image)
+                    };
+                    graph.add_input_param(node_id, port.to_owned(), dt, vt, ene::InputParamKind::ConnectionOnly, true);
+                }
+                for &port in self.ports().1 {
+                    let dt = match port {
+                        "modulation" => EditorDataType::Modulation,
+                        "palette" => EditorDataType::Palette,
+                        _ => EditorDataType::Image,
+                    };
+                    graph.add_output_param(node_id, port.to_owned(), dt);
+                }
             }
             EditorNodeTemplate::Composite => {
                 graph.add_input_param(
@@ -3306,6 +6078,83 @@ impl ene::NodeTemplateTrait for EditorNodeTemplate {
             EditorNodeTemplate::Field => {
                 graph.add_output_param(node_id, "modulation".to_owned(), EditorDataType::Modulation);
             }
+            EditorNodeTemplate::Curve | EditorNodeTemplate::AudioReactive => {
+                graph.add_output_param(node_id, "modulation".to_owned(), EditorDataType::Modulation);
+            }
+            EditorNodeTemplate::VideoFrameIn | EditorNodeTemplate::VideoFrameInB | EditorNodeTemplate::VideoFramePicker | EditorNodeTemplate::LiveInput => {
+                graph.add_output_param(node_id, "image".to_owned(), EditorDataType::Image);
+            }
+            EditorNodeTemplate::ContourLines
+            | EditorNodeTemplate::Halftone
+            | EditorNodeTemplate::ChromaticAberration
+            | EditorNodeTemplate::Bloom
+            | EditorNodeTemplate::ExtractChannel
+            | EditorNodeTemplate::CmykHalftone
+            | EditorNodeTemplate::FlowField
+            | EditorNodeTemplate::AsciiDither
+            | EditorNodeTemplate::JpegGlitch
+            | EditorNodeTemplate::ToneCurve
+            | EditorNodeTemplate::PolarCoords
+            | EditorNodeTemplate::Kaleidoscope
+            | EditorNodeTemplate::Feedback
+            | EditorNodeTemplate::ColorRamp
+            | EditorNodeTemplate::ApplyLut
+            | EditorNodeTemplate::RiemersmaDither => {
+                graph.add_input_param(
+                    node_id,
+                    "image".to_owned(),
+                    EditorDataType::Image,
+                    EditorValueType::Image,
+                    ene::InputParamKind::ConnectionOnly,
+                    true,
+                );
+                graph.add_output_param(node_id, "image".to_owned(), EditorDataType::Image);
+            }
+            EditorNodeTemplate::GradientMap => {
+                graph.add_input_param(
+                    node_id,
+                    "image".to_owned(),
+                    EditorDataType::Image,
+                    EditorValueType::Image,
+                    ene::InputParamKind::ConnectionOnly,
+                    true,
+                );
+                graph.add_input_param(
+                    node_id,
+                    "palette".to_owned(),
+                    EditorDataType::Palette,
+                    EditorValueType::Palette,
+                    ene::InputParamKind::ConnectionOnly,
+                    true,
+                );
+                graph.add_output_param(node_id, "image".to_owned(), EditorDataType::Image);
+            }
+            EditorNodeTemplate::BuiltinPalette => {
+                graph.add_output_param(node_id, "palette".to_owned(), EditorDataType::Palette);
+            }
+            EditorNodeTemplate::CombineChannels => {
+                for port in ["a", "b", "c"] {
+                    graph.add_input_param(
+                        node_id,
+                        port.to_owned(),
+                        EditorDataType::Image,
+                        EditorValueType::Image,
+                        ene::InputParamKind::ConnectionOnly,
+                        true,
+                    );
+                }
+                graph.add_output_param(node_id, "image".to_owned(), EditorDataType::Image);
+            }
+            EditorNodeTemplate::VideoFrameOut => {
+                graph.add_input_param(
+                    node_id,
+                    "image".to_owned(),
+                    EditorDataType::Image,
+                    EditorValueType::Image,
+                    ene::InputParamKind::ConnectionOnly,
+                    true,
+                );
+            }
             EditorNodeTemplate::ModMath => {
                 for port in ["a", "b"] {
                     graph.add_input_param(
@@ -3338,7 +6187,11 @@ impl ene::NodeTemplateTrait for EditorNodeTemplate {
                 );
                 graph.add_output_param(node_id, "image".to_owned(), EditorDataType::Image);
             }
-            EditorNodeTemplate::Checkerboard | EditorNodeTemplate::Gradient | EditorNodeTemplate::Bars => {
+            EditorNodeTemplate::Checkerboard
+            | EditorNodeTemplate::Gradient
+            | EditorNodeTemplate::Bars
+            | EditorNodeTemplate::TemporalNoise
+            | EditorNodeTemplate::Noise => {
                 graph.add_output_param(node_id, "image".to_owned(), EditorDataType::Image);
             }
             EditorNodeTemplate::StripesPattern | EditorNodeTemplate::PatternExpr => {
@@ -3563,6 +6416,16 @@ impl ene::NodeTemplateTrait for EditorNodeTemplate {
                 );
             }
         }
+        if self.has_effect_mask() {
+            graph.add_input_param(
+                node_id,
+                EFFECT_MASK_PORT.to_owned(),
+                EditorDataType::Image,
+                EditorValueType::Image,
+                ene::InputParamKind::ConnectionOnly,
+                true,
+            );
+        }
     }
 }
 
@@ -3572,7 +6435,7 @@ impl ene::NodeTemplateIter for AllEditorNodeTemplates {
     type Item = EditorNodeTemplate;
 
     fn all_kinds(&self) -> Vec<EditorNodeTemplate> {
-        EditorNodeTemplate::ALL.to_vec()
+        EditorNodeTemplate::listed().collect()
     }
 }
 
@@ -3594,7 +6457,8 @@ pub struct NodeEditorScreen {
     /// can read the actual pixels this graph produced. This is the seam
     /// Phase 4's unification hangs on: Presets mode no longer runs its
     /// own separate `apply_preset` call, it just reads this.
-    last_result: Option<Buffer>,
+    /// Shared with the engine's cache (no per-eval copy).
+    last_result: Option<dgraph::ImageRef>,
     status: String,
     /// Where the next "Add to Canvas" click from the Node Library panel
     /// places a node -- nudged each time so repeated clicks don't stack
@@ -3618,17 +6482,1349 @@ pub struct NodeEditorScreen {
     /// `None` until "Load Video" succeeds. `video_input_path` is the
     /// original file (kept for audio when re-encoding); `video_frame` is
     /// which extracted frame is currently loaded as the graph's source to
-    /// work on. See the Video panel in `ui` and `render_video`.
+    /// work on. See the Video panel in `ui` and `start_video_render`.
     video_session: Option<crate::video::VideoSession>,
     video_input_path: Option<PathBuf>,
     video_frame: usize,
+    /// Keyframing (16f): the current video frame fed to `Video Frame In`
+    /// nodes, and the current time (`0..1` through the clip) fed to
+    /// `Curve` nodes. The working-frame scrubber sets both while editing;
+    /// the render loop advances them per frame.
+    video_current_frame: Option<Buffer>,
+    current_time: f32,
+    /// Second video source (for `Video Frame In B` -- e.g. warping video
+    /// A's frames by video B's). Its frames are advanced in lockstep with
+    /// the primary video (clamped to B's length).
+    video_session_b: Option<crate::video::VideoSession>,
+    video_input_path_b: Option<PathBuf>,
+    video_current_frame_b: Option<Buffer>,
+    /// Output-video frame-rate override (fps). `0` means keep the source
+    /// clip's rate; any positive value re-encodes the export at that rate.
+    export_fps: f32,
+    /// Set for exactly one evaluation when the timeline should advance a
+    /// frame (per-frame video render, or a scrub): Feedback nodes capture
+    /// their output into `feedback_prev` only on those evals, so trails
+    /// build up frame-by-frame rather than on every interactive re-eval.
+    advance_feedback: bool,
+    /// Node Library panel: live search text and the selected category tab
+    /// (`None` = the "All" tab). Search, when non-empty, overrides the tab
+    /// and matches across every category.
+    library_search: String,
+    library_category: Option<NodeCategory>,
+    /// Auto preview resolution: when on, `preview_downscale` is adjusted
+    /// after each interactive eval to keep it responsive. `last_eval_ms`
+    /// is the most recent graph-evaluation time (ms), shown in the panel.
+    auto_preview: bool,
+    last_eval_ms: f32,
+    /// Canvas right-click "add node" popup: `(screen_pos, graph_pos)` of
+    /// where it opened (screen for the popup, graph-space for the new
+    /// node), plus its live search text. `None` = closed.
+    add_menu: Option<(egui::Pos2, egui::Pos2)>,
+    add_menu_search: String,
+    /// Linear-light (gamma-correct) dithering: when on, every black/white
+    /// dither node gets an implicit sRGB->linear conversion in front of
+    /// it, so dot density matches actual light output. Saved per project.
+    linear_dither: bool,
+    /// Undo/redo history: compact JSON snapshots (`to_project`) of past and
+    /// undone states, plus the last committed state. A new step is
+    /// committed once an edit gesture ends (mouse released, no text field
+    /// focused) and the graph actually differs from `committed`.
+    undo_stack: Vec<String>,
+    redo_stack: Vec<String>,
+    committed: Option<String>,
+    history_dirty: bool,
+    history_last_check: std::time::Instant,
+    /// The canvas rect from the last frame (for keyboard-opened menus).
+    last_editor_rect: egui::Rect,
+    /// Runtime data (see `RuntimeData`) of nodes that left the graph --
+    /// deleted, or replaced by a preset load -- keyed by uid, so undoing
+    /// back to a state that had them restores their images. Moved, never
+    /// copied; cleared when a new document is opened.
+    runtime_stash: HashMap<u64, RuntimeData>,
+    runtime_stash_order: std::collections::VecDeque<u64>,
+    /// Bumped every time a new preview result is produced, so the scopes
+    /// only recompute when the output actually changed.
+    result_generation: u64,
+    scope_cache: Option<ScopeCache>,
+    /// Animate-a-still: length/rate of the rendered animation, and (while
+    /// one renders) its duration so audio-reactive nodes map time right.
+    anim_frames: u32,
+    anim_fps: f32,
+    timeline_override_secs: Option<f32>,
+    /// Frame index of the frame being rendered (None when not rendering).
+    render_frame: Option<u32>,
+    /// A/B wipe compare: a second node shown on the far side of a wipe
+    /// line in the preview (display only; exports are unaffected).
+    compare_output: Option<ene::NodeId>,
+    compare_wipe: f32,
+    compare_vertical: bool,
+    /// Built sub-graphs of Group nodes (keyed by the group's editor id,
+    /// with a content signature), images of nodes that live inside
+    /// groups (by node uid), and an Ungroup requested from a node button.
+    group_subs: HashMap<GroupPath, (u64, EditorState)>,
+    /// Group project -> its content hash, so an unchanged group isn't
+    /// re-serialised to JSON on every evaluation. Holding the Arc keeps
+    /// the pointer comparison sound (no address reuse).
+    group_sig_memo: HashMap<GroupPath, (std::sync::Arc<ProjectFile>, u64)>,
+    /// Bumped whenever stateful nodes inside groups capture a new frame.
+    group_state_gen: u64,
+    group_images: HashMap<u64, (Buffer, Option<PathBuf>)>,
+    pending_ungroup: Option<ene::NodeId>,
+    /// Live playback of the video (or the still's animation) in the preview.
+    playing: bool,
+    play_loop: bool,
+    play_clock: Option<std::time::Instant>,
+    play_accum: f32,
+    play_last_frame: Option<std::time::Instant>,
+    play_fps: f32,
+    /// Global soundtrack (Video panel): used for export and by any audio
+    /// node without its own file.
+    soundtrack: Option<(PathBuf, std::sync::Arc<dither_core::dither::audio::AudioEnvelope>)>,
+    /// Editing inside a group (see `enter_group`).
+    group_stack: Vec<GroupFrame>,
+    group_input_images: [Option<(Buffer, u32)>; 2],
+    pending_open_group: Option<ene::NodeId>,
+    /// A Video Frame In node's Load Video button was pressed (B = true).
+    pending_video_dialog: Option<bool>,
+    /// Why the last video load failed (shown on Video Frame In).
+    video_error: Option<String>,
+    /// Background video load in progress (job, is video B).
+    video_load: Option<(crate::video::VideoLoad, bool)>,
+    video_load_preview_shown: bool,
+    /// Decoded video frames for Video Frame Picker (small LRU).
+    /// Running live captures (key = device|size|fps) and the device list.
+    live: HashMap<String, crate::video::LiveCapture>,
+    live_seen_gen: u64,
+    live_devices: Vec<(String, String)>,
+    /// MIDI / OSC input and Learn state.
+    control: crate::control::ControlHub,
+    control_seen_gen: u64,
+    learning: Option<ene::NodeId>,
+    learn_from_gen: u64,
+    /// Last painted point on the preview (for spacing brush dabs).
+    paint_last: Option<egui::Pos2>,
+    /// First-run welcome / help window.
+    welcome_open: bool,
+    /// Render resolution divisor (1 = full, 2 = half...).
+    render_downscale: u32,
+    /// A headless copy used for background rendering (no preview texture).
+    headless: bool,
+    /// The background render, if one is running.
+    bg_render: Option<BgRender>,
+    /// Random number state for Shuffle / Randomise.
+    rng_state: u64,
+    /// "Update preview when I let go" (instead of live while dragging).
+    preview_on_release: bool,
+    pending_reeval: bool,
+    /// Pre-rendered playback: preview frames kept after the first pass so
+    /// later loops play at full speed. Cleared on any edit.
+    play_cache_on: bool,
+    play_cache: HashMap<u32, egui::TextureHandle>,
+    in_play_advance: bool,
+    /// Pre-render of every frame into the playback cache: (next, total).
+    prerender: Option<(u32, u32)>,
+    /// Preview paused: edits are remembered and applied on resume.
+    preview_paused: bool,
+    /// Template gallery thumbnails (by template index) and the source
+    /// they were made from.
+    template_thumbs: HashMap<usize, egui::TextureHandle>,
+    template_thumb_sig: u64,
+    /// UI upgrades: theme, panels, pop-out preview, simple mode, node
+    /// thumbnails / info, start screen, recent projects.
+    theme: u8,
+    applied_theme: Option<u16>,
+    /// Accent colour (index into `ACCENTS`).
+    accent: u8,
+    /// Performance mode: full-screen preview window + scene slots (1-9).
+    performance: bool,
+    scenes: [Option<String>; 9],
+    show_library: bool,
+    show_preview_panel: bool,
+    preview_popout: bool,
+    simple_mode: bool,
+    node_thumbs_on: bool,
+    node_thumb_tex: HashMap<ene::NodeId, egui::TextureHandle>,
+    /// Which engine output each thumbnail was made from (Arc pointer), so
+    /// unchanged nodes aren't re-downscaled and re-uploaded every eval.
+    node_thumb_src: HashMap<ene::NodeId, usize>,
+    node_info: HashMap<ene::NodeId, String>,
+    show_minimap: bool,
+    recent: Vec<PathBuf>,
+    start_screen: bool,
+    /// Settings window.
+    settings_open: bool,
+    /// Help menu: which help window is open, the node-reference search,
+    /// and the cached System check report.
+    help_page: Option<help::HelpPage>,
+    help_search: String,
+    help_syscheck: Option<String>,
+    /// Templates window.
+    templates_open: bool,
+    templates: Vec<TemplateEntry>,
+    template_search: String,
+    template_save_name: String,
+    template_save_desc: String,
+    template_save_tags: String,
+    frame_cache: std::sync::Mutex<(HashMap<PathBuf, std::sync::Arc<Buffer>>, std::collections::VecDeque<PathBuf>)>,
+    engine_cache: Option<EngineCache>,
+    render_job: Option<RenderJob>,
+}
+
+/// The evaluation engine kept alive between re-evaluations (Batch 7).
+/// Previously a brand-new engine was built -- and every node recomputed --
+/// on every single edit. Now each editor node's change `fingerprint` is
+/// compared to last time and only nodes that actually changed get a new
+/// kind; the engine's own dirty propagation then recomputes just them and
+/// whatever is downstream, while everything upstream/unrelated is served
+/// from its per-node cache.
+/// Parameter drivers: the numeric settings each node kind reads (derived
+/// from `build_kind`), so any of them can be animated by a modulation
+/// source.
+impl EditorNodeTemplate {
+    fn driver_fields(&self) -> &'static [&'static str] {
+        match self {
+            EditorNodeTemplate::ApplyLut => &["lut_mix"],
+            EditorNodeTemplate::AsciiDither => &["ascii_cell"],
+            EditorNodeTemplate::AudioReactive => &["audio_gain", "audio_smooth", "audio_floor"],
+            EditorNodeTemplate::Bars => &["gen_width", "gen_height", "stripes_angle", "stripes_spacing", "stripes_thickness", "bars_softness"],
+            EditorNodeTemplate::BayerPattern => &["bayer_size", "pattern_threshold", "pattern_contrast"],
+            EditorNodeTemplate::BeatPulse => &["beat_sensitivity", "beat_min_gap", "beat_bpm", "beat_attack", "beat_decay"],
+            EditorNodeTemplate::BitCrush => &["bit_crush_bits"],
+            EditorNodeTemplate::Blend => &["blend_mix"],
+            EditorNodeTemplate::BlockDisplace => &["block_size", "block_max_offset", "block_seed"],
+            EditorNodeTemplate::Bloom => &["bloom_threshold", "blur_radius", "bloom_intensity"],
+            EditorNodeTemplate::BlueNoisePattern => &["bayer_size", "block_seed", "pattern_threshold", "pattern_contrast"],
+            EditorNodeTemplate::Blur => &["blur_radius"],
+            EditorNodeTemplate::BrightnessContrast => &["brightness", "contrast"],
+            EditorNodeTemplate::Checkerboard => &["gen_width", "gen_height", "gen_cell_size"],
+            EditorNodeTemplate::ChromaticAberration => &["chroma_amount"],
+            EditorNodeTemplate::ClusteredDotPattern => &["bayer_size", "pattern_threshold", "pattern_contrast"],
+            EditorNodeTemplate::CmykHalftone => &["cmyk_cell"],
+            EditorNodeTemplate::ColorBalance => &["cb_shadows", "cb_midtones", "cb_highlights"],
+            EditorNodeTemplate::ColorDither => &["quantize_levels"],
+            EditorNodeTemplate::ColorGrid => &["color_grid_interval", "sample_chunk_radius", "color_grid_brightness_mix", "blend_mix"],
+            EditorNodeTemplate::ContourLines => &["contour_bands", "contour_thickness"],
+            EditorNodeTemplate::Convert => &["pattern_cells_w", "pattern_cells_h", "gen_width", "gen_height", "palette_size"],
+            EditorNodeTemplate::Crop => &["crop_x0", "crop_y0", "crop_x1", "crop_y1"],
+            EditorNodeTemplate::Datamosh => &["mosh_block", "mosh_search", "mosh_amplify", "mosh_residual", "mosh_heal", "mosh_start"],
+            EditorNodeTemplate::DatamoshBloom => &["mosh_block", "mosh_search", "mosh_amplify", "mosh_residual", "mosh_heal", "mosh_start"],
+            EditorNodeTemplate::DatamoshTransition => &["mosh_block", "mosh_search", "mosh_amplify", "mosh_residual", "mosh_heal", "mosh_start"],
+            EditorNodeTemplate::DisplaceImage => &["displace_x_strength", "displace_y_strength"],
+            EditorNodeTemplate::DisplacePattern => &["displace_amount"],
+            EditorNodeTemplate::DomainWarp => &["warp_amount", "distort_scale"],
+            EditorNodeTemplate::Downscale => &["downscale_factor"],
+            EditorNodeTemplate::Emboss => &["sharpen_amount", "stripes_angle"],
+            EditorNodeTemplate::Feedback => &["feedback_decay"],
+            EditorNodeTemplate::Field => &["gen_width", "gen_height", "field_cx", "field_cy", "field_angle", "field_phase", "field_scale"],
+            EditorNodeTemplate::FlowField => &["flow_spacing", "flow_length"],
+            EditorNodeTemplate::Gamma => &["gamma_value"],
+            EditorNodeTemplate::Gradient => &["gen_width", "gen_height"],
+            EditorNodeTemplate::GroupKnob => &["knob_value"],
+            EditorNodeTemplate::Halftone => &["halftone_cell", "halftone_angle"],
+            EditorNodeTemplate::HsvAdjust => &["hue_shift", "sat_mul", "val_mul"],
+            EditorNodeTemplate::HueRotate => &["hue_shift"],
+            EditorNodeTemplate::ImageStats => &["stats_gain"],
+            EditorNodeTemplate::ImageToPattern => &["pattern_cells_w", "pattern_cells_h"],
+            EditorNodeTemplate::JpegGlitch => &["jpeg_quality", "jpeg_block_shift", "jpeg_corruption", "jpeg_seed"],
+            EditorNodeTemplate::Kaleidoscope => &["kaleido_segments", "kaleido_angle", "warp_cx", "warp_cy"],
+            EditorNodeTemplate::Kuwahara => &["blur_radius"],
+            EditorNodeTemplate::Levels => &["brightness", "contrast", "gamma_value"],
+            EditorNodeTemplate::Lfo => &["lfo_rate", "lfo_phase", "lfo_duty", "lfo_min", "lfo_max", "lfo_seed"],
+            EditorNodeTemplate::LineContour => &["line_spacing", "line_thickness", "line_amount", "line_dot_spacing", "line_noise_amount", "line_noise_length", "line_noise_speed", "line_noise_spike"],
+            EditorNodeTemplate::ModMath => &["mod_a_const", "mod_b_const", "mod_mix"],
+            EditorNodeTemplate::ModMix => &["modmix_amount"],
+            EditorNodeTemplate::ModulatedDiffuse => &["line_scale", "warp_scale"],
+            EditorNodeTemplate::Mosaic => &["gen_cell_size"],
+            EditorNodeTemplate::MotionSmear => &["mosh_block", "mosh_search", "mosh_amplify", "mosh_residual", "mosh_heal", "mosh_start"],
+            EditorNodeTemplate::MotionTransfer => &["mosh_block", "mosh_search", "mosh_amplify", "mosh_residual", "mosh_heal", "mosh_start"],
+            EditorNodeTemplate::Noise => &["gen_width", "gen_height", "noise_scale", "noise_octaves", "noise_gen_seed", "noise_speed"],
+            EditorNodeTemplate::NoiseOverlay => &["noise_amount", "noise_seed"],
+            EditorNodeTemplate::Number => &["number_value"],
+            EditorNodeTemplate::PaletteDither => &["bayer_size"],
+            EditorNodeTemplate::PaletteExtract => &["palette_size"],
+            EditorNodeTemplate::PaletteFromRegion => &["sample_x", "sample_y", "sample_chunk_radius", "palette_size"],
+            EditorNodeTemplate::PatternExpr => &["bayer_size", "pattern_threshold", "pattern_contrast"],
+            EditorNodeTemplate::PatternPreview => &["gen_width", "gen_height"],
+            EditorNodeTemplate::PatternWarp => &["warp_amount", "distort_scale"],
+            EditorNodeTemplate::PerspectiveSkew => &["perspective_skew"],
+            EditorNodeTemplate::PinchBulge => &["warp_amount", "vignette_radius", "sample_x", "sample_y"],
+            EditorNodeTemplate::PixelSort => &["pixel_sort_low", "pixel_sort_high"],
+            EditorNodeTemplate::PolarCoords => &["warp_cx", "warp_cy"],
+            EditorNodeTemplate::Quantize => &["quantize_levels"],
+            EditorNodeTemplate::Ripple => &["warp_amount", "distort_scale", "sample_x", "sample_y"],
+            EditorNodeTemplate::SampleColor => &["sample_x", "sample_y", "sample_chunk_radius"],
+            EditorNodeTemplate::Scanlines => &["scanline_spacing", "scanline_thickness", "scanline_strength"],
+            EditorNodeTemplate::Sensor => &["sensor_area"],
+            EditorNodeTemplate::SensorAdjust => &["sensor_gain", "sensor_gamma", "blur_radius"],
+            EditorNodeTemplate::Sharpen => &["sharpen_amount", "blur_radius"],
+            EditorNodeTemplate::SignalMod => &["sig_depth", "sig_freq", "sig_angle"],
+            EditorNodeTemplate::SliceGlitch => &["block_size", "block_max_offset", "block_seed"],
+            EditorNodeTemplate::StripesPattern => &["bayer_size", "stripes_angle", "stripes_phase", "stripes_spacing", "stripes_thickness", "pattern_threshold", "pattern_contrast"],
+            EditorNodeTemplate::TemporalNoise => &["gen_width", "gen_height", "temporal_scale", "temporal_seed", "temporal_speed"],
+            EditorNodeTemplate::ThresholdHard => &["threshold_value"],
+            EditorNodeTemplate::Tile => &["pattern_cells_w", "pattern_cells_h"],
+            EditorNodeTemplate::TimeDisplace => &["slit_depth", "slit_block"],
+            EditorNodeTemplate::Transfer => &["xfer_amount", "xfer_radius"],
+            EditorNodeTemplate::Twirl => &["twirl_strength", "twirl_radius", "warp_cx", "warp_cy"],
+            EditorNodeTemplate::UpscaleNearest => &["upscale_factor"],
+            EditorNodeTemplate::Vhs => &["vhs_bleed", "vhs_tracking", "vhs_noise", "vhs_wobble", "vhs_fade", "vhs_seed"],
+            EditorNodeTemplate::Vignette => &["vignette_strength", "vignette_radius"],
+            EditorNodeTemplate::VoronoiCells => &["pattern_cells_w", "block_seed"],
+            EditorNodeTemplate::VideoFramePicker => &["picker_frame"],
+            EditorNodeTemplate::ScanJitter => &["jitter_amount", "jitter_flicker", "jitter_band"],
+            t if t.fx_kind().is_some() => &FX_FIELDS[..t.fx_kind().map(|k| k.params().len()).unwrap_or(0)],
+            EditorNodeTemplate::ShapeMask => &["mask_cx", "mask_cy", "mask_w", "mask_h", "mask_angle", "mask_feather"],
+            _ => &[],
+        }
+    }
+}
+
+/// Driver field names for Fx parameters ("fx0".."fx7").
+static FX_FIELDS: [&str; 8] = ["fx0", "fx1", "fx2", "fx3", "fx4", "fx5", "fx6", "fx7"];
+
+fn fx_index(name: &str) -> Option<usize> {
+    name.strip_prefix("fx").and_then(|n| n.parse::<usize>().ok()).filter(|i| *i < 8)
+}
+
+/// Readable name of a driver field, using the Fx parameter names.
+fn pretty_field_for(t: EditorNodeTemplate, name: &str) -> String {
+    if let (Some(k), Some(i)) = (t.fx_kind(), fx_index(name)) {
+        if let Some(spec) = k.params().get(i) {
+            return spec.name.to_owned();
+        }
+    }
+    pretty_field(name)
+}
+
+fn set_driver_field(d: &mut EditorNodeData, name: &str, v: f32) {
+    if let Some(i) = fx_index(name) {
+        d.fx[i] = v;
+        return;
+    }
+    match name {
+        "picker_frame" => d.picker_frame = v.round() as i32,
+        "jitter_amount" => d.jitter_amount = v,
+        "jitter_flicker" => d.jitter_flicker = v,
+        "jitter_band" => d.jitter_band = v.round().max(1.0) as u32,
+        "line_noise_amount" => d.line_noise_amount = v,
+        "line_noise_length" => d.line_noise_length = v,
+        "line_noise_speed" => d.line_noise_speed = v,
+        "line_noise_spike" => d.line_noise_spike = v,
+        "mask_cx" => d.mask_cx = v,
+        "mask_cy" => d.mask_cy = v,
+        "mask_w" => d.mask_w = v,
+        "mask_h" => d.mask_h = v,
+        "mask_angle" => d.mask_angle = v,
+        "mask_feather" => d.mask_feather = v,
+        "ascii_cell" => d.ascii_cell = v.round().max(0.0) as u32,
+        "audio_floor" => d.audio_floor = v,
+        "audio_gain" => d.audio_gain = v,
+        "audio_smooth" => d.audio_smooth = v,
+        "bars_softness" => d.bars_softness = v,
+        "bayer_size" => d.bayer_size = v.round().max(0.0) as u32,
+        "beat_attack" => d.beat_attack = v,
+        "beat_bpm" => d.beat_bpm = v,
+        "beat_decay" => d.beat_decay = v,
+        "beat_min_gap" => d.beat_min_gap = v,
+        "beat_sensitivity" => d.beat_sensitivity = v,
+        "bit_crush_bits" => d.bit_crush_bits = v.round().max(0.0) as u32,
+        "blend_mix" => d.blend_mix = v,
+        "block_max_offset" => d.block_max_offset = v.round().max(0.0) as u32,
+        "block_seed" => d.block_seed = v.round().max(0.0) as u32,
+        "block_size" => d.block_size = v.round().max(0.0) as u32,
+        "bloom_intensity" => d.bloom_intensity = v,
+        "bloom_threshold" => d.bloom_threshold = v,
+        "blur_radius" => d.blur_radius = v.round().max(0.0) as u32,
+        "brightness" => d.brightness = v,
+        "cb_highlights" => d.cb_highlights = v,
+        "cb_midtones" => d.cb_midtones = v,
+        "cb_shadows" => d.cb_shadows = v,
+        "chroma_amount" => d.chroma_amount = v,
+        "cmyk_cell" => d.cmyk_cell = v.round().max(0.0) as u32,
+        "color_grid_brightness_mix" => d.color_grid_brightness_mix = v,
+        "color_grid_interval" => d.color_grid_interval = v.round().max(0.0) as u32,
+        "contour_bands" => d.contour_bands = v.round().max(0.0) as u32,
+        "contour_thickness" => d.contour_thickness = v.round().max(0.0) as u32,
+        "contrast" => d.contrast = v,
+        "crop_x0" => d.crop_x0 = v,
+        "crop_x1" => d.crop_x1 = v,
+        "crop_y0" => d.crop_y0 = v,
+        "crop_y1" => d.crop_y1 = v,
+        "displace_amount" => d.displace_amount = v,
+        "displace_x_strength" => d.displace_x_strength = v,
+        "displace_y_strength" => d.displace_y_strength = v,
+        "distort_scale" => d.distort_scale = v,
+        "downscale_factor" => d.downscale_factor = v.round().max(0.0) as u32,
+        "feedback_decay" => d.feedback_decay = v,
+        "field_angle" => d.field_angle = v,
+        "field_cx" => d.field_cx = v,
+        "field_cy" => d.field_cy = v,
+        "field_phase" => d.field_phase = v,
+        "field_scale" => d.field_scale = v,
+        "flow_length" => d.flow_length = v,
+        "flow_spacing" => d.flow_spacing = v.round().max(0.0) as u32,
+        "gamma_value" => d.gamma_value = v,
+        "gen_cell_size" => d.gen_cell_size = v.round().max(0.0) as u32,
+        "gen_height" => d.gen_height = v.round().max(0.0) as u32,
+        "gen_width" => d.gen_width = v.round().max(0.0) as u32,
+        "halftone_angle" => d.halftone_angle = v,
+        "halftone_cell" => d.halftone_cell = v.round().max(0.0) as u32,
+        "hue_shift" => d.hue_shift = v,
+        "jpeg_block_shift" => d.jpeg_block_shift = v.round().max(0.0) as u32,
+        "jpeg_corruption" => d.jpeg_corruption = v,
+        "jpeg_quality" => d.jpeg_quality = v,
+        "jpeg_seed" => d.jpeg_seed = v.round().max(0.0) as u32,
+        "kaleido_angle" => d.kaleido_angle = v,
+        "kaleido_segments" => d.kaleido_segments = v.round().max(0.0) as u32,
+        "knob_value" => d.knob_value = v,
+        "lfo_duty" => d.lfo_duty = v,
+        "lfo_max" => d.lfo_max = v,
+        "lfo_min" => d.lfo_min = v,
+        "lfo_phase" => d.lfo_phase = v,
+        "lfo_rate" => d.lfo_rate = v,
+        "lfo_seed" => d.lfo_seed = v.round().max(0.0) as u32,
+        "line_amount" => d.line_amount = v,
+        "line_dot_spacing" => d.line_dot_spacing = v.round().max(0.0) as u32,
+        "line_scale" => d.line_scale = v,
+        "line_spacing" => d.line_spacing = v.round().max(0.0) as u32,
+        "line_thickness" => d.line_thickness = v.round().max(0.0) as u32,
+        "lut_mix" => d.lut_mix = v,
+        "mod_a_const" => d.mod_a_const = v,
+        "mod_b_const" => d.mod_b_const = v,
+        "mod_mix" => d.mod_mix = v,
+        "modmix_amount" => d.modmix_amount = v,
+        "mosh_amplify" => d.mosh_amplify = v,
+        "mosh_block" => d.mosh_block = v.round().max(0.0) as u32,
+        "mosh_heal" => d.mosh_heal = v,
+        "mosh_residual" => d.mosh_residual = v,
+        "mosh_search" => d.mosh_search = v.round().max(0.0) as u32,
+        "mosh_start" => d.mosh_start = v.round().max(0.0) as u32,
+        "noise_amount" => d.noise_amount = v,
+        "noise_gen_seed" => d.noise_gen_seed = v.round().max(0.0) as u32,
+        "noise_octaves" => d.noise_octaves = v.round().max(0.0) as u32,
+        "noise_scale" => d.noise_scale = v.round().max(0.0) as u32,
+        "noise_seed" => d.noise_seed = v.round().max(0.0) as u32,
+        "noise_speed" => d.noise_speed = v,
+        "number_value" => d.number_value = v,
+        "palette_size" => d.palette_size = v.round().max(0.0) as u32,
+        "pattern_cells_h" => d.pattern_cells_h = v.round().max(0.0) as u32,
+        "pattern_cells_w" => d.pattern_cells_w = v.round().max(0.0) as u32,
+        "pattern_contrast" => d.pattern_contrast = v,
+        "pattern_threshold" => d.pattern_threshold = v,
+        "perspective_skew" => d.perspective_skew = v,
+        "pixel_sort_high" => d.pixel_sort_high = v,
+        "pixel_sort_low" => d.pixel_sort_low = v,
+        "quantize_levels" => d.quantize_levels = v.round().max(0.0) as u32,
+        "sample_chunk_radius" => d.sample_chunk_radius = v.round().max(0.0) as u32,
+        "sample_x" => d.sample_x = v,
+        "sample_y" => d.sample_y = v,
+        "sat_mul" => d.sat_mul = v,
+        "scanline_spacing" => d.scanline_spacing = v.round().max(0.0) as u32,
+        "scanline_strength" => d.scanline_strength = v,
+        "scanline_thickness" => d.scanline_thickness = v.round().max(0.0) as u32,
+        "sensor_area" => d.sensor_area = v.round().max(0.0) as u32,
+        "sensor_gain" => d.sensor_gain = v,
+        "sensor_gamma" => d.sensor_gamma = v,
+        "sharpen_amount" => d.sharpen_amount = v,
+        "sig_angle" => d.sig_angle = v,
+        "sig_depth" => d.sig_depth = v,
+        "sig_freq" => d.sig_freq = v,
+        "slit_block" => d.slit_block = v.round().max(0.0) as u32,
+        "slit_depth" => d.slit_depth = v.round().max(0.0) as u32,
+        "stats_gain" => d.stats_gain = v,
+        "stripes_angle" => d.stripes_angle = v,
+        "stripes_phase" => d.stripes_phase = v,
+        "stripes_spacing" => d.stripes_spacing = v.round().max(0.0) as u32,
+        "stripes_thickness" => d.stripes_thickness = v.round().max(0.0) as u32,
+        "temporal_scale" => d.temporal_scale = v.round().max(0.0) as u32,
+        "temporal_seed" => d.temporal_seed = v.round().max(0.0) as u32,
+        "temporal_speed" => d.temporal_speed = v,
+        "threshold_value" => d.threshold_value = v,
+        "twirl_radius" => d.twirl_radius = v,
+        "twirl_strength" => d.twirl_strength = v,
+        "upscale_factor" => d.upscale_factor = v.round().max(0.0) as u32,
+        "val_mul" => d.val_mul = v,
+        "vhs_bleed" => d.vhs_bleed = v,
+        "vhs_fade" => d.vhs_fade = v,
+        "vhs_noise" => d.vhs_noise = v,
+        "vhs_seed" => d.vhs_seed = v.round().max(0.0) as u32,
+        "vhs_tracking" => d.vhs_tracking = v,
+        "vhs_wobble" => d.vhs_wobble = v,
+        "vignette_radius" => d.vignette_radius = v,
+        "vignette_strength" => d.vignette_strength = v,
+        "warp_amount" => d.warp_amount = v,
+        "warp_cx" => d.warp_cx = v,
+        "warp_cy" => d.warp_cy = v,
+        "warp_scale" => d.warp_scale = v,
+        "xfer_amount" => d.xfer_amount = v,
+        "xfer_radius" => d.xfer_radius = v.round().max(0.0) as u32,
+        _ => {}
+    }
+}
+
+fn get_driver_field(d: &EditorNodeData, name: &str) -> f32 {
+    if let Some(i) = fx_index(name) {
+        return d.fx[i];
+    }
+    match name {
+        "picker_frame" => d.picker_frame as f32,
+        "jitter_amount" => d.jitter_amount,
+        "jitter_flicker" => d.jitter_flicker,
+        "jitter_band" => d.jitter_band as f32,
+        "line_noise_amount" => d.line_noise_amount,
+        "line_noise_length" => d.line_noise_length,
+        "line_noise_speed" => d.line_noise_speed,
+        "line_noise_spike" => d.line_noise_spike,
+        "mask_cx" => d.mask_cx,
+        "mask_cy" => d.mask_cy,
+        "mask_w" => d.mask_w,
+        "mask_h" => d.mask_h,
+        "mask_angle" => d.mask_angle,
+        "mask_feather" => d.mask_feather,
+        "ascii_cell" => d.ascii_cell as f32,
+        "audio_floor" => d.audio_floor as f32,
+        "audio_gain" => d.audio_gain as f32,
+        "audio_smooth" => d.audio_smooth as f32,
+        "bars_softness" => d.bars_softness as f32,
+        "bayer_size" => d.bayer_size as f32,
+        "beat_attack" => d.beat_attack as f32,
+        "beat_bpm" => d.beat_bpm as f32,
+        "beat_decay" => d.beat_decay as f32,
+        "beat_min_gap" => d.beat_min_gap as f32,
+        "beat_sensitivity" => d.beat_sensitivity as f32,
+        "bit_crush_bits" => d.bit_crush_bits as f32,
+        "blend_mix" => d.blend_mix as f32,
+        "block_max_offset" => d.block_max_offset as f32,
+        "block_seed" => d.block_seed as f32,
+        "block_size" => d.block_size as f32,
+        "bloom_intensity" => d.bloom_intensity as f32,
+        "bloom_threshold" => d.bloom_threshold as f32,
+        "blur_radius" => d.blur_radius as f32,
+        "brightness" => d.brightness as f32,
+        "cb_highlights" => d.cb_highlights as f32,
+        "cb_midtones" => d.cb_midtones as f32,
+        "cb_shadows" => d.cb_shadows as f32,
+        "chroma_amount" => d.chroma_amount as f32,
+        "cmyk_cell" => d.cmyk_cell as f32,
+        "color_grid_brightness_mix" => d.color_grid_brightness_mix as f32,
+        "color_grid_interval" => d.color_grid_interval as f32,
+        "contour_bands" => d.contour_bands as f32,
+        "contour_thickness" => d.contour_thickness as f32,
+        "contrast" => d.contrast as f32,
+        "crop_x0" => d.crop_x0 as f32,
+        "crop_x1" => d.crop_x1 as f32,
+        "crop_y0" => d.crop_y0 as f32,
+        "crop_y1" => d.crop_y1 as f32,
+        "displace_amount" => d.displace_amount as f32,
+        "displace_x_strength" => d.displace_x_strength as f32,
+        "displace_y_strength" => d.displace_y_strength as f32,
+        "distort_scale" => d.distort_scale as f32,
+        "downscale_factor" => d.downscale_factor as f32,
+        "feedback_decay" => d.feedback_decay as f32,
+        "field_angle" => d.field_angle as f32,
+        "field_cx" => d.field_cx as f32,
+        "field_cy" => d.field_cy as f32,
+        "field_phase" => d.field_phase as f32,
+        "field_scale" => d.field_scale as f32,
+        "flow_length" => d.flow_length as f32,
+        "flow_spacing" => d.flow_spacing as f32,
+        "gamma_value" => d.gamma_value as f32,
+        "gen_cell_size" => d.gen_cell_size as f32,
+        "gen_height" => d.gen_height as f32,
+        "gen_width" => d.gen_width as f32,
+        "halftone_angle" => d.halftone_angle as f32,
+        "halftone_cell" => d.halftone_cell as f32,
+        "hue_shift" => d.hue_shift as f32,
+        "jpeg_block_shift" => d.jpeg_block_shift as f32,
+        "jpeg_corruption" => d.jpeg_corruption as f32,
+        "jpeg_quality" => d.jpeg_quality as f32,
+        "jpeg_seed" => d.jpeg_seed as f32,
+        "kaleido_angle" => d.kaleido_angle as f32,
+        "kaleido_segments" => d.kaleido_segments as f32,
+        "knob_value" => d.knob_value as f32,
+        "lfo_duty" => d.lfo_duty as f32,
+        "lfo_max" => d.lfo_max as f32,
+        "lfo_min" => d.lfo_min as f32,
+        "lfo_phase" => d.lfo_phase as f32,
+        "lfo_rate" => d.lfo_rate as f32,
+        "lfo_seed" => d.lfo_seed as f32,
+        "line_amount" => d.line_amount as f32,
+        "line_dot_spacing" => d.line_dot_spacing as f32,
+        "line_scale" => d.line_scale as f32,
+        "line_spacing" => d.line_spacing as f32,
+        "line_thickness" => d.line_thickness as f32,
+        "lut_mix" => d.lut_mix as f32,
+        "mod_a_const" => d.mod_a_const as f32,
+        "mod_b_const" => d.mod_b_const as f32,
+        "mod_mix" => d.mod_mix as f32,
+        "modmix_amount" => d.modmix_amount as f32,
+        "mosh_amplify" => d.mosh_amplify as f32,
+        "mosh_block" => d.mosh_block as f32,
+        "mosh_heal" => d.mosh_heal as f32,
+        "mosh_residual" => d.mosh_residual as f32,
+        "mosh_search" => d.mosh_search as f32,
+        "mosh_start" => d.mosh_start as f32,
+        "noise_amount" => d.noise_amount as f32,
+        "noise_gen_seed" => d.noise_gen_seed as f32,
+        "noise_octaves" => d.noise_octaves as f32,
+        "noise_scale" => d.noise_scale as f32,
+        "noise_seed" => d.noise_seed as f32,
+        "noise_speed" => d.noise_speed as f32,
+        "number_value" => d.number_value as f32,
+        "palette_size" => d.palette_size as f32,
+        "pattern_cells_h" => d.pattern_cells_h as f32,
+        "pattern_cells_w" => d.pattern_cells_w as f32,
+        "pattern_contrast" => d.pattern_contrast as f32,
+        "pattern_threshold" => d.pattern_threshold as f32,
+        "perspective_skew" => d.perspective_skew as f32,
+        "pixel_sort_high" => d.pixel_sort_high as f32,
+        "pixel_sort_low" => d.pixel_sort_low as f32,
+        "quantize_levels" => d.quantize_levels as f32,
+        "sample_chunk_radius" => d.sample_chunk_radius as f32,
+        "sample_x" => d.sample_x as f32,
+        "sample_y" => d.sample_y as f32,
+        "sat_mul" => d.sat_mul as f32,
+        "scanline_spacing" => d.scanline_spacing as f32,
+        "scanline_strength" => d.scanline_strength as f32,
+        "scanline_thickness" => d.scanline_thickness as f32,
+        "sensor_area" => d.sensor_area as f32,
+        "sensor_gain" => d.sensor_gain as f32,
+        "sensor_gamma" => d.sensor_gamma as f32,
+        "sharpen_amount" => d.sharpen_amount as f32,
+        "sig_angle" => d.sig_angle as f32,
+        "sig_depth" => d.sig_depth as f32,
+        "sig_freq" => d.sig_freq as f32,
+        "slit_block" => d.slit_block as f32,
+        "slit_depth" => d.slit_depth as f32,
+        "stats_gain" => d.stats_gain as f32,
+        "stripes_angle" => d.stripes_angle as f32,
+        "stripes_phase" => d.stripes_phase as f32,
+        "stripes_spacing" => d.stripes_spacing as f32,
+        "stripes_thickness" => d.stripes_thickness as f32,
+        "temporal_scale" => d.temporal_scale as f32,
+        "temporal_seed" => d.temporal_seed as f32,
+        "temporal_speed" => d.temporal_speed as f32,
+        "threshold_value" => d.threshold_value as f32,
+        "twirl_radius" => d.twirl_radius as f32,
+        "twirl_strength" => d.twirl_strength as f32,
+        "upscale_factor" => d.upscale_factor as f32,
+        "val_mul" => d.val_mul as f32,
+        "vhs_bleed" => d.vhs_bleed as f32,
+        "vhs_fade" => d.vhs_fade as f32,
+        "vhs_noise" => d.vhs_noise as f32,
+        "vhs_seed" => d.vhs_seed as f32,
+        "vhs_tracking" => d.vhs_tracking as f32,
+        "vhs_wobble" => d.vhs_wobble as f32,
+        "vignette_radius" => d.vignette_radius as f32,
+        "vignette_strength" => d.vignette_strength as f32,
+        "warp_amount" => d.warp_amount as f32,
+        "warp_cx" => d.warp_cx as f32,
+        "warp_cy" => d.warp_cy as f32,
+        "warp_scale" => d.warp_scale as f32,
+        "xfer_amount" => d.xfer_amount as f32,
+        "xfer_radius" => d.xfer_radius as f32,
+        _ => 0.0,
+    }
+}
+
+/// Node kinds whose settings are measured in pixels.
+fn scales_with_resolution(t: EditorNodeTemplate) -> bool {
+    use EditorNodeTemplate as T;
+    matches!(
+        t,
+        T::LineContour
+            | T::Bloom
+            | T::Blur
+            | T::Sharpen
+            | T::ChromaticAberration
+            | T::Scanlines
+            | T::SliceGlitch
+            | T::Halftone
+            | T::CmykHalftone
+            | T::ScanJitter
+            | T::LineTaper
+            | T::ParticleScatter
+            | T::EdgeTraceLines
+            | T::ChromaticLineSplit
+            | T::Afterglow
+            | T::DepthFromImage
+            | T::SubjectIsolation
+            | T::GlowStreaks
+            | T::TextOverlay
+            | T::HalftoneLines
+            | T::DitherLab
+            | T::ReactionDiffusion
+            | T::CellularAutomata
+            | T::ParticleFlow
+            | T::CoherentDiffusion
+            | T::ScopeLines
+            | T::MaskMerge
+            | T::MaskMath
+    )
+}
+
+/// Copy of `d` with its pixel-sized settings divided by `factor`.
+fn scale_pixel_params(d: &EditorNodeData, factor: u32) -> EditorNodeData {
+    let f = factor.max(1) as f32;
+    let px = |v: u32| if v == 0 { 0 } else { ((v as f32 / f).round() as u32).max(1) };
+    let mut c = d.clone();
+    c.line_spacing = px(d.line_spacing).max(2);
+    c.line_thickness = px(d.line_thickness);
+    c.line_amount = d.line_amount / f;
+    c.line_dot_spacing = px(d.line_dot_spacing);
+    c.line_noise_amount = d.line_noise_amount / f;
+    c.line_noise_length = (d.line_noise_length / f).max(1.0);
+    c.blur_radius = px(d.blur_radius);
+    c.chroma_amount = d.chroma_amount / f;
+    c.scanline_spacing = px(d.scanline_spacing).max(1);
+    c.scanline_thickness = px(d.scanline_thickness);
+    c.block_size = px(d.block_size);
+    c.block_max_offset = px(d.block_max_offset);
+    c.halftone_cell = px(d.halftone_cell).max(2);
+    c.cmyk_cell = px(d.cmyk_cell).max(2);
+    c.jitter_band = px(d.jitter_band);
+    c.jitter_amount = d.jitter_amount / f;
+    // Fx parameters measured in pixels.
+    if let Some(k) = d.template.fx_kind() {
+        use dither_core::dither::fx::FxKind as K;
+        let idx: &[usize] = match k {
+            K::LineTaper => &[3],
+            K::ParticleScatter => &[0, 2, 5],
+            K::EdgeTraceLines => &[1, 4],
+            K::ChromaticLineSplit => &[0, 1, 2, 3, 4],
+            K::DepthFromImage => &[0],
+            K::SubjectIsolation => &[3],
+            K::GlowStreaks => &[1],
+            K::TextOverlay => &[2],
+            K::HalftoneLines => &[0, 2, 3],
+            K::Afterglow => &[],
+            K::DitherLab => &[2],
+            K::ParticleFlow => &[0, 1, 3],
+            K::ScopeLines => &[1, 2],
+            K::CellularAutomata => &[2],
+            K::ReactionDiffusion | K::CoherentDiffusion => &[],
+            K::MaskMerge => &[0, 1],
+            K::MaskMath => &[1, 2],
+            K::KeyMask => &[],
+        };
+        for &i in idx {
+            let v = d.fx[i];
+            // Sign-preserving (Mask Merge's choke is negative to shrink).
+            c.fx[i] = if v == 0.0 {
+                0.0
+            } else if v < 0.0 {
+                (v / f).min(-1.0)
+            } else {
+                (v / f).max(1.0)
+            };
+        }
+    }
+    c
+}
+
+/// Linear interpolation through sorted (time, value) keyframes.
+fn interp_keys(keys: &[(f32, f32)], t: f32, ease: u8) -> f32 {
+    let shape = |f: f32| -> f32 {
+        let f = f.clamp(0.0, 1.0);
+        match ease {
+            1 => f * f,
+            2 => 1.0 - (1.0 - f) * (1.0 - f),
+            3 => f * f * (3.0 - 2.0 * f),
+            4 => 0.0,
+            _ => f,
+        }
+    };
+    match keys {
+        [] => 0.0,
+        [only] => only.1,
+        _ => {
+            if t <= keys[0].0 {
+                return keys[0].1;
+            }
+            for w in keys.windows(2) {
+                if t <= w[1].0 {
+                    let span = (w[1].0 - w[0].0).max(1e-6);
+                    return w[0].1 + (w[1].1 - w[0].1) * shape((t - w[0].0) / span);
+                }
+            }
+            keys[keys.len() - 1].1
+        }
+    }
+}
+
+/// Map key of a Live Input node's capture (device + size + fps).
+fn live_key(d: &EditorNodeData) -> String {
+    format!("{}|{}x{}@{}", d.live_device, d.live_w, d.live_h, d.live_fps)
+}
+
+/// Parse a palette file: hex lists ("#ff8800" / "ff8800" per line) or GIMP
+/// .gpl ("255 136 0  name").
+fn parse_palette_text(text: &str) -> Vec<[f32; 4]> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with("GIMP") || t.starts_with("Name:") || t.starts_with("Columns:") || t.starts_with('#') && t.len() < 7 {
+            continue;
+        }
+        let hex = t.trim_start_matches('#');
+        if hex.len() >= 6 && hex[..6].chars().all(|c| c.is_ascii_hexdigit()) {
+            let v = u32::from_str_radix(&hex[..6], 16).unwrap_or(0);
+            out.push([((v >> 16) & 255) as f32 / 255.0, ((v >> 8) & 255) as f32 / 255.0, (v & 255) as f32 / 255.0, 1.0]);
+            continue;
+        }
+        let nums: Vec<u32> = t.split_whitespace().take(3).filter_map(|n| n.parse().ok()).collect();
+        if nums.len() == 3 {
+            out.push([nums[0].min(255) as f32 / 255.0, nums[1].min(255) as f32 / 255.0, nums[2].min(255) as f32 / 255.0, 1.0]);
+        }
+    }
+    out
+}
+
+/// "twirl_strength" -> "twirl strength".
+fn pretty_field(name: &str) -> String {
+    name.replace('_', " ")
+}
+
+/// Built-in look templates (`crates/dither-app/templates/*.dithertemplate`).
+/// A template is JSON: name, description, tags and a `graph` whose nodes
+/// only need `template`, `x`, `y` and whichever settings differ from that
+/// node's defaults (see `template_to_project`).
+const BUILTIN_TEMPLATES: &[&str] = &[
+    include_str!("../templates/cyan_zigzag_scan.dithertemplate"),
+    include_str!("../templates/subject_vs_background.dithertemplate"),
+    include_str!("../templates/hologram_scan_video.dithertemplate"),
+    include_str!("../templates/magenta_particle_figure.dithertemplate"),
+    include_str!("../templates/neon_contour_flowers.dithertemplate"),
+    include_str!("../templates/retro_3d_palette.dithertemplate"),
+    include_str!("../templates/bayer_screen.dithertemplate"),
+    include_str!("../templates/cga.dithertemplate"),
+    include_str!("../templates/classic_mac_1bit.dithertemplate"),
+    include_str!("../templates/cmyk_print.dithertemplate"),
+    include_str!("../templates/game_boy.dithertemplate"),
+    include_str!("../templates/grayscale_4.dithertemplate"),
+    include_str!("../templates/newspaper_halftone.dithertemplate"),
+    include_str!("../templates/pico8.dithertemplate"),
+    include_str!("../templates/risograph_duotone.dithertemplate"),
+    include_str!("../templates/teletext.dithertemplate"),
+    include_str!("../templates/vhs_90s.dithertemplate"),
+];
+
+#[derive(Clone)]
+struct TemplateEntry {
+    name: String,
+    description: String,
+    tags: Vec<String>,
+    graph: serde_json::Value,
+    builtin: bool,
+}
+
+fn parse_template(text: &str, builtin: bool) -> Result<TemplateEntry, String> {
+    let v: serde_json::Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    let graph = v.get("graph").cloned().ok_or_else(|| "missing \"graph\"".to_owned())?;
+    let s = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_owned();
+    Ok(TemplateEntry {
+        name: if s("name").is_empty() { "Untitled".to_owned() } else { s("name") },
+        description: s("description"),
+        tags: v
+            .get("tags")
+            .and_then(|t| t.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect())
+            .unwrap_or_default(),
+        graph,
+        builtin,
+    })
+}
+
+/// App-wide settings file (currently just "use the GPU").
+fn app_settings_path() -> PathBuf {
+    user_templates_dir().join("settings.json")
+}
+
+fn settings_json() -> serde_json::Value {
+    std::fs::read_to_string(app_settings_path())
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .unwrap_or_else(|| serde_json::json!({}))
+}
+
+/// Read-modify-write one app setting.
+fn set_setting(key: &str, value: serde_json::Value) {
+    let mut v = settings_json();
+    if let Some(o) = v.as_object_mut() {
+        o.insert(key.to_owned(), value);
+    }
+    let _ = std::fs::create_dir_all(user_templates_dir());
+    let _ = std::fs::write(app_settings_path(), v.to_string());
+}
+
+/// Whether the GPU is enabled (default: yes).
+fn load_app_settings() -> bool {
+    std::fs::read_to_string(app_settings_path())
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|v| v.get("gpu").and_then(|g| g.as_bool()))
+        .unwrap_or(true)
+}
+
+fn save_app_settings(gpu: bool) {
+    set_setting("gpu", serde_json::json!(gpu));
+}
+
+/// UI themes (Settings > Theme).
+const THEMES: [&str; 5] = ["Dark", "Light", "Terminal (green)", "Amber CRT", "Midnight"];
+
+/// Accent colours (Settings > Accent).
+const ACCENTS: [(&str, [u8; 3]); 8] = [
+    ("Electric blue", [61, 123, 255]),
+    ("Signal orange", [255, 122, 26]),
+    ("Acid lime", [182, 242, 60]),
+    ("Ultraviolet", [139, 92, 255]),
+    ("Magenta", [255, 79, 216]),
+    ("Cyan", [51, 225, 255]),
+    ("Gold", [255, 200, 80]),
+    ("Mono white", [242, 243, 245]),
+];
+
+
+/// Apply theme `t` with accent `accent` (index into `ACCENTS`).
+fn apply_theme_accent(ctx: &egui::Context, t: u8, accent_idx: Option<usize>) {
+    use egui::Color32 as C;
+    let mut v = if t == 1 { egui::Visuals::light() } else { egui::Visuals::dark() };
+    let (bg, panel, accent, text): (C, C, C, Option<C>) = match t {
+        1 => (C::from_gray(246), C::from_gray(236), C::from_rgb(40, 110, 230), None),
+        2 => (C::from_rgb(4, 10, 6), C::from_rgb(8, 18, 10), C::from_rgb(60, 255, 120), Some(C::from_rgb(120, 255, 150))),
+        3 => (C::from_rgb(12, 8, 2), C::from_rgb(22, 14, 4), C::from_rgb(255, 176, 40), Some(C::from_rgb(255, 196, 110))),
+        4 => (C::from_rgb(10, 12, 24), C::from_rgb(16, 20, 38), C::from_rgb(120, 150, 255), None),
+        _ => (C::from_gray(24), C::from_gray(30), C::from_rgb(90, 170, 255), None),
+    };
+    let accent = match accent_idx.and_then(|i| ACCENTS.get(i)) {
+        Some((_, [r, g, b])) => C::from_rgb(*r, *g, *b),
+        None => accent,
+    };
+    v.panel_fill = panel;
+    v.window_fill = panel;
+    v.extreme_bg_color = bg;
+    v.faint_bg_color = panel;
+    v.selection.bg_fill = accent.linear_multiply(0.45);
+    v.selection.stroke.color = accent;
+    v.hyperlink_color = accent;
+    v.widgets.hovered.bg_stroke.color = accent;
+    v.widgets.active.bg_fill = accent.linear_multiply(0.6);
+    v.override_text_color = text;
+    ctx.set_visuals(v);
+}
+
+/// Title-bar tint for each node category (`theme` 1 = light).
+fn category_color(c: NodeCategory, theme: u8) -> egui::Color32 {
+    use egui::Color32 as C;
+    let base = match c {
+        NodeCategory::Sources => C::from_rgb(40, 140, 130),
+        NodeCategory::Patterns => C::from_rgb(120, 90, 170),
+        NodeCategory::Dither => C::from_rgb(60, 110, 200),
+        NodeCategory::ColorTone => C::from_rgb(200, 120, 50),
+        NodeCategory::Palette => C::from_rgb(190, 80, 140),
+        NodeCategory::Stylize => C::from_rgb(70, 150, 80),
+        NodeCategory::Distort => C::from_rgb(170, 150, 40),
+        NodeCategory::Glitch => C::from_rgb(190, 60, 60),
+        NodeCategory::Modulation => C::from_rgb(140, 100, 220),
+        NodeCategory::Combine => C::from_rgb(80, 120, 150),
+        NodeCategory::Masks => C::from_rgb(210, 210, 215),
+        NodeCategory::Utility => C::from_rgb(100, 100, 110),
+        NodeCategory::Output => C::from_rgb(40, 160, 70),
+    };
+    if theme == 1 {
+        C::from_rgb(
+            (base.r() as u16 / 2 + 128) as u8,
+            (base.g() as u16 / 2 + 128) as u8,
+            (base.b() as u16 / 2 + 128) as u8,
+        )
+    } else {
+        base.linear_multiply(0.55)
+    }
+}
+
+/// Where "Save as template" writes and where your templates are read from.
+fn user_templates_dir() -> PathBuf {
+    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join(crate::brand::DATA_DIR_NAME)
+}
+
+/// Width (at 100% zoom) of a node's settings area.
+const NODE_BODY_WIDTH: f32 = 224.0;
+
+/// Name of the extra input every effect node gets (see `has_effect_mask`).
+const EFFECT_MASK_PORT: &str = "effect mask";
+
+/// Current node-editor zoom as seen by a widget inside a node (the node
+/// library scales the style's spacing by the zoom; default height 18).
+fn node_zoom(ui: &egui::Ui) -> f32 {
+    (ui.spacing().interact_size.y / 18.0).clamp(0.3, 3.0)
+}
+
+/// Example graphs offered in the toolbar's "Starters" menu.
+const STARTERS: [&str; 5] = [
+    "Datamosh transition (A melts into B)",
+    "VHS + beat flash",
+    "Motion slit-scan",
+    "LFO-wobbled dither",
+    "Liquid motion smear",
+];
+
+/// A render running on its own thread with its own copy of the graph, so
+/// it continues while the window is in the background and you can keep
+/// editing.
+struct BgRender {
+    progress: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    total: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    finishing: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    started: std::time::Instant,
+    handle: Option<std::thread::JoinHandle<String>>,
+}
+
+/// Saved outer graph while editing inside a group.
+struct GroupFrame {
+    outer_state: EditorState,
+    outer_project: ProjectFile,
+    group_editor_id: ene::NodeId,
+    group_index: usize,
+    outer_active: Option<ene::NodeId>,
+    knobs: [f32; 4],
+    name: String,
+    undo: Vec<String>,
+    redo: Vec<String>,
+    committed: Option<String>,
+    stash: HashMap<u64, RuntimeData>,
+    stash_order: std::collections::VecDeque<u64>,
+    /// The enclosing level's frozen group inputs (restored on exit).
+    saved_inputs: [Option<(Buffer, u32)>; 2],
+}
+
+/// A Group's context while building its sub-graph: the engine inputs
+/// wired into the group's ports, and its knob values.
+struct GroupCtx {
+    in_a: Option<dgraph::InputRef>,
+    in_b: Option<dgraph::InputRef>,
+    knobs: [f32; 4],
+}
+
+/// A group's location: the Group node ids from the top graph down
+/// (nested groups have longer paths).
+type GroupPath = Vec<ene::NodeId>;
+type EGraph = ene::Graph<EditorNodeData, EditorDataType, EditorValueType>;
+
+/// Store each stateful node's per-frame state (Feedback trail, Datamosh
+/// held frame, motion-stat previous frame, Time Displace history) after
+/// a timeline-advancing evaluation of `graph`.
+fn capture_stateful(graph: &mut EGraph, id_map: &HashMap<ene::NodeId, dgraph::NodeId>, engine: &dgraph::Graph) {
+    let mut updates: Vec<(ene::NodeId, dgraph::ImageRef)> = Vec::new();
+    for (editor_id, node) in graph.nodes.iter() {
+        if matches!(
+            node.user_data.template,
+            EditorNodeTemplate::Feedback
+                | EditorNodeTemplate::Afterglow
+                | EditorNodeTemplate::ReactionDiffusion
+                | EditorNodeTemplate::CellularAutomata
+                | EditorNodeTemplate::ParticleFlow
+                | EditorNodeTemplate::CoherentDiffusion
+        ) {
+            if let Some(&our) = id_map.get(&editor_id) {
+                if let Some(dgraph::Value::Image(img)) = engine.cached(our) {
+                    updates.push((editor_id, img.clone()));
+                }
+            }
+        }
+    }
+    for (editor_id, buf) in updates {
+        if let Some(node) = graph.nodes.get_mut(editor_id) {
+            node.user_data.feedback_prev = Some(buf);
+        }
+    }
+    // Datamosh: the output becomes next frame's held picture, the
+    // captured motion source next frame's `prev_src`. Before the start
+    // frame the state is cleared so the start frame is a clean keyframe.
+    type MoshUpdate = (ene::NodeId, Buffer, Option<Buffer>, Option<(Buffer, Buffer)>, bool);
+    let mut mosh_updates: Vec<MoshUpdate> = Vec::new();
+    for (editor_id, node) in graph.nodes.iter() {
+        if node.user_data.template.mosh_variant().is_none() {
+            continue;
+        }
+        let Some(&our) = id_map.get(&editor_id) else { continue };
+        let Some(dgraph::Value::Image(img)) = engine.cached(our) else { continue };
+        let (src, pair, active) = match node.user_data.mosh_capture.lock() {
+            Ok(c) => (c.src.clone(), c.pair.clone(), c.active),
+            Err(_) => (None, None, false),
+        };
+        mosh_updates.push((editor_id, Buffer::clone(img), src, pair, active));
+    }
+    for (editor_id, img, src, pair, active) in mosh_updates {
+        if let Some(node) = graph.nodes.get_mut(editor_id) {
+            let d = &mut node.user_data;
+            if active {
+                d.mosh_held = Some(img);
+                d.mosh_prev = src;
+                if d.mosh_pair.is_none() && pair.is_some() {
+                    d.mosh_pair = pair;
+                }
+            } else {
+                d.mosh_held = None;
+                d.mosh_prev = None;
+                d.mosh_pair = None;
+            }
+        }
+    }
+    // Image Stats (motion) and Time Displace: remember this frame's input
+    // (taken, so a node that wasn't recomputed doesn't push a duplicate).
+    for (_, node) in graph.nodes.iter_mut() {
+        let d = &mut node.user_data;
+        match d.template {
+            EditorNodeTemplate::ImageStats => {
+                let src = d.mosh_capture.lock().ok().and_then(|mut c| c.src.take());
+                if let Some(src) = src {
+                    d.mosh_prev = Some(src);
+                }
+            }
+            EditorNodeTemplate::TimeDisplace => {
+                let src = d.mosh_capture.lock().ok().and_then(|mut c| c.src.take());
+                if let Some(src) = src {
+                    // Memory budget: ~1.5 GB of history at most.
+                    let cap = (1_500_000_000usize / src.pixels.len().max(1)).max(1);
+                    d.slit_history.insert(0, std::sync::Arc::new(src));
+                    let keep = (d.slit_depth.saturating_sub(1) as usize).min(cap);
+                    d.slit_history.truncate(keep);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Clear every stateful node's per-frame state in `graph`.
+fn reset_stateful(graph: &mut EGraph) {
+    for (_, node) in graph.nodes.iter_mut() {
+        let d = &mut node.user_data;
+        d.feedback_prev = None;
+        d.mosh_prev = None;
+        d.mosh_held = None;
+        d.mosh_pair = None;
+        d.slit_history.clear();
+    }
+}
+
+struct EngineCache {
+    engine: dgraph::Graph,
+    id_map: HashMap<ene::NodeId, dgraph::NodeId>,
+    /// Persistent linear-light splice node per binary-dither editor node.
+    lin_map: HashMap<ene::NodeId, dgraph::NodeId>,
+    fingerprints: HashMap<ene::NodeId, u64>,
+    downscale: u32,
+    linear: bool,
+    /// Per Group node: engine ids of its sub-graph's nodes; the content
+    /// signature they were built from; last sub-graph fingerprint.
+    group_maps: HashMap<GroupPath, HashMap<ene::NodeId, dgraph::NodeId>>,
+    group_sigs: HashMap<GroupPath, u64>,
+    group_fps: HashMap<GroupPath, u64>,
+    /// Last applied parameter-driver values per node.
+    driver_vals: HashMap<ene::NodeId, Vec<u32>>,
+    /// Effect mask: engine node id -> the hidden node running the actual
+    /// effect (the visible id becomes the masked merge).
+    mask_map: HashMap<dgraph::NodeId, dgraph::NodeId>,
+}
+
+/// Effect mask: when a mask is wired into a node's "effect mask" input,
+/// run the node's real kind in a hidden engine node and turn the visible
+/// node into a Mask Merge of (effect, untouched input) by that mask. Every
+/// effect node gets this for free -- no extra nodes needed.
+#[allow(clippy::too_many_arguments)]
+fn wrap_effect_mask(
+    graph: &EGraph,
+    node: &ene::Node<EditorNodeData>,
+    id_map: &HashMap<ene::NodeId, dgraph::NodeId>,
+    kind: dgraph::NodeKind,
+    our_id: dgraph::NodeId,
+    engine: &mut dgraph::Graph,
+    mask_map: &mut HashMap<dgraph::NodeId, dgraph::NodeId>,
+    downscale: u32,
+) -> dgraph::NodeKind {
+    let data = &node.user_data;
+    if data.bypassed || !data.template.has_effect_mask() {
+        return kind;
+    }
+    let Some(mask) = resolve_input(graph, node, EFFECT_MASK_PORT, id_map) else {
+        return kind;
+    };
+    let inner = match mask_map.get(&our_id) {
+        Some(&i) => {
+            engine.set_kind(i, kind);
+            i
+        }
+        None => {
+            let i = engine.add_node(kind);
+            mask_map.insert(our_id, i);
+            i
+        }
+    };
+    let mut p = [0.0f32; 8];
+    p[0] = data.effect_mask_feather / downscale.max(1) as f32;
+    p[2] = if data.effect_mask_invert { 1.0 } else { 0.0 };
+    p[6] = 1.0;
+    p[7] = data.effect_mask_amount;
+    dgraph::NodeKind::Fx {
+        input: Some(dgraph::InputRef::new(inner)),
+        guide: resolve_input(graph, node, data.template.primary_input_port(), id_map),
+        extra: [Some(mask), None],
+        kind: dither_core::dither::fx::FxKind::MaskMerge,
+        params: p,
+        text: String::new(),
+        time: 0.0,
+        prev: None,
+    }
+}
+
+/// What a render job is producing.
+enum RenderJobKind {
+    Video {
+        /// Streams the source video's frames as raw RGBA (no PNG reads).
+        decoder: crate::video::FrameDecoder,
+        /// The session's extracted frames (only used to restore the
+        /// working frame afterwards).
+        frames: Vec<PathBuf>,
+        in_fps: String,
+    },
+    Animation {
+        fps: f32,
+        is_gif: bool,
+        gif_frames: Vec<crate::gif_io::GifFrame>,
+    },
+}
+
+/// A video/animation render in progress. Frames are rendered a few per UI
+/// frame within a small time budget, so the window stays responsive --
+/// live progress bar, live preview of each finished frame, and a Cancel
+/// button. Source frames are streamed from ffmpeg and finished frames are
+/// streamed straight into the encoder (hardware VideoToolbox when
+/// available) on a background thread -- no intermediate image files.
+struct RenderJob {
+    kind: RenderJobKind,
+    /// First source frame (video trim start); rendered frame `i` is source
+    /// frame `first + i`.
+    first: usize,
+    /// Seconds to skip into the soundtrack (= trim start).
+    audio_offset: f32,
+    output: PathBuf,
+    out_fps: String,
+    /// Soundtrack to mux in (the source video's own audio, or an Audio
+    /// Reactive node's file).
+    audio: Option<PathBuf>,
+    next: usize,
+    total: usize,
+    saved_time: f32,
+    restored: bool,
+    started: std::time::Instant,
+    /// Live MP4 encoder, started when the first frame's size is known.
+    stream: Option<crate::video::FrameEncoder>,
+    /// Final phase: waiting for the encoder thread to finish the file.
+    encoder: Option<std::thread::JoinHandle<Result<(), String>>>,
+    cancel: bool,
+}
+
+/// Hash an optional image's identity + a sparse content sample, cheaply
+/// (never the whole buffer).
+/// A source image for the engine at preview `downscale`, without first
+/// copying the full-size frame (only the downscaled result is allocated).
+fn scaled_source(src: Option<&Buffer>, downscale: u32) -> dgraph::ImageRef {
+    std::sync::Arc::new(match src {
+        Some(b) if downscale > 1 => dither_core::resize::downscale_box(b, downscale),
+        Some(b) => b.clone(),
+        None => Buffer::new(1, 1),
+    })
+}
+
+/// Same for already-shared frames (camera, frame cache): full resolution
+/// is a refcount bump, not a copy.
+fn scaled_shared(src: Option<std::sync::Arc<Buffer>>, downscale: u32) -> dgraph::ImageRef {
+    match src {
+        Some(b) if downscale > 1 => std::sync::Arc::new(dither_core::resize::downscale_box(&b, downscale)),
+        Some(b) => b,
+        None => std::sync::Arc::new(Buffer::new(1, 1)),
+    }
+}
+
+fn hash_buffer_sig(b: Option<&Buffer>, h: &mut std::collections::hash_map::DefaultHasher) {
+    use std::hash::Hash;
+    match b {
+        None => 0u8.hash(h),
+        Some(b) => {
+            (b.width, b.height, b.pixels.len(), b.pixels.as_ptr() as usize).hash(h);
+            let n = b.pixels.len();
+            let step = (n / 1024).max(1);
+            let mut i = 0;
+            while i < n {
+                b.pixels[i].hash(h);
+                i += step;
+            }
+        }
+    }
+}
+
+/// Precomputed scope data for one preview result.
+struct ScopeCache {
+    generation: u64,
+    /// Per intensity 0..=255: counts for [R, G, B, Luma].
+    hist: Vec<[u32; 4]>,
+    hist_max: u32,
+    waveform: egui::TextureHandle,
+}
+
+/// Build histogram + luma waveform for `buf`. Subsamples big images to
+/// ~250k pixels so this stays fast.
+fn compute_scopes(ctx: &egui::Context, buf: &Buffer, generation: u64) -> ScopeCache {
+    const WW: usize = 256;
+    const WH: usize = 100;
+    let w = (buf.width as usize).max(1);
+    let total = buf.pixels.len() / 4;
+    let step = (total / 250_000).max(1);
+    let mut hist = vec![[0u32; 4]; 256];
+    let mut wave = vec![0u32; WW * WH];
+    for (i, px) in buf.pixels.chunks_exact(4).enumerate().step_by(step) {
+        let (r, g, b) = (px[0] as usize, px[1] as usize, px[2] as usize);
+        let l = ((0.299 * r as f32 + 0.587 * g as f32 + 0.114 * b as f32).round() as usize).min(255);
+        hist[r][0] += 1;
+        hist[g][1] += 1;
+        hist[b][2] += 1;
+        hist[l][3] += 1;
+        let col = (i % w) * WW / w;
+        let row = (WH - 1) - l * (WH - 1) / 255;
+        wave[row * WW + col.min(WW - 1)] += 1;
+    }
+    // Ignore the pure-black/white end bins when scaling, so a clipped
+    // image doesn't flatten the rest of the histogram.
+    let hist_max = hist[1..255].iter().flat_map(|b| b.iter()).copied().max().unwrap_or(1).max(1);
+    let wmax = (wave.iter().copied().max().unwrap_or(1).max(1) as f32).ln_1p();
+    let mut rgba = Vec::with_capacity(WW * WH * 4);
+    for &c in &wave {
+        if c == 0 {
+            rgba.extend_from_slice(&[12, 12, 12, 255]);
+        } else {
+            let t = ((c as f32).ln_1p() / wmax).clamp(0.0, 1.0);
+            let v = 50.0 + 205.0 * t;
+            rgba.extend_from_slice(&[(v * 0.45) as u8, v as u8, (v * 0.6) as u8, 255]);
+        }
+    }
+    let image = egui::ColorImage::from_rgba_unmultiplied([WW, WH], &rgba);
+    let waveform = ctx.load_texture("scope_waveform", image, egui::TextureOptions::LINEAR);
+    ScopeCache { generation, hist, hist_max, waveform }
 }
 
 impl NodeEditorScreen {
     pub fn new() -> Self {
+        Self::new_with_gpu(load_app_settings())
+    }
+
+    /// `new`, choosing whether to start the GPU (thumbnail renderers don't).
+    fn new_with_gpu(use_gpu: bool) -> Self {
         Self {
             state: ene::GraphEditorState::new(1.0),
-            user_state: EditorUserState,
+            user_state: EditorUserState::default(),
             active_output: None,
             result_texture: None,
             last_result: None,
@@ -3640,12 +7836,122 @@ impl NodeEditorScreen {
             // Tried once at startup; `None` (no adapter, headless
             // environment, ...) just means every node runs on the CPU,
             // same as before this round -- not a startup error.
-            gpu: crate::gpu::GpuContext::new(),
-            gpu_enabled: true,
+            gpu: if use_gpu { crate::gpu::GpuContext::new() } else { None },
+            gpu_enabled: use_gpu,
             preview_downscale: 1,
             video_session: None,
             video_input_path: None,
             video_frame: 0,
+            video_current_frame: None,
+            current_time: 0.0,
+            video_session_b: None,
+            video_input_path_b: None,
+            video_current_frame_b: None,
+            export_fps: 0.0,
+            advance_feedback: false,
+            library_search: String::new(),
+            library_category: None,
+            auto_preview: true,
+            last_eval_ms: 0.0,
+            add_menu: None,
+            add_menu_search: String::new(),
+            linear_dither: false,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            committed: None,
+            history_dirty: true,
+            history_last_check: std::time::Instant::now(),
+            last_editor_rect: egui::Rect::NOTHING,
+            runtime_stash: HashMap::new(),
+            runtime_stash_order: std::collections::VecDeque::new(),
+            result_generation: 0,
+            scope_cache: None,
+            anim_frames: 120,
+            anim_fps: 30.0,
+            timeline_override_secs: None,
+            render_frame: None,
+            compare_output: None,
+            compare_wipe: 0.5,
+            compare_vertical: true,
+            group_subs: HashMap::new(),
+            group_sig_memo: HashMap::new(),
+            group_state_gen: 0,
+            group_images: HashMap::new(),
+            pending_ungroup: None,
+            playing: false,
+            play_loop: true,
+            play_clock: None,
+            play_accum: 0.0,
+            play_last_frame: None,
+            play_fps: 0.0,
+            soundtrack: None,
+            group_stack: Vec::new(),
+            group_input_images: [None, None],
+            pending_open_group: None,
+            pending_video_dialog: None,
+            video_error: None,
+            video_load: None,
+            video_load_preview_shown: false,
+            live: HashMap::new(),
+            live_seen_gen: 0,
+            live_devices: Vec::new(),
+            control: Default::default(),
+            control_seen_gen: 0,
+            learning: None,
+            learn_from_gen: 0,
+            paint_last: None,
+            welcome_open: !user_templates_dir().join(".welcome_seen").exists()
+                || settings_json().get("start_screen").and_then(|v| v.as_bool()).unwrap_or(true),
+            render_downscale: 1,
+            headless: false,
+            bg_render: None,
+            rng_state: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0x1234_5678)
+                | 1,
+            preview_on_release: false,
+            pending_reeval: false,
+            play_cache_on: false,
+            play_cache: HashMap::new(),
+            in_play_advance: false,
+            prerender: None,
+            preview_paused: false,
+            template_thumbs: HashMap::new(),
+            template_thumb_sig: 0,
+            theme: settings_json().get("theme").and_then(|v| v.as_u64()).unwrap_or(0) as u8,
+            applied_theme: None,
+            accent: settings_json().get("accent").and_then(|v| v.as_u64()).unwrap_or(0) as u8,
+            performance: false,
+            scenes: Default::default(),
+            show_library: true,
+            show_preview_panel: true,
+            preview_popout: false,
+            simple_mode: false,
+            node_thumbs_on: settings_json().get("node_thumbs").and_then(|v| v.as_bool()).unwrap_or(true),
+            node_thumb_tex: HashMap::new(),
+            node_thumb_src: HashMap::new(),
+            node_info: HashMap::new(),
+            show_minimap: true,
+            recent: settings_json()
+                .get("recent")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|x| x.as_str().map(PathBuf::from)).collect())
+                .unwrap_or_default(),
+            start_screen: settings_json().get("start_screen").and_then(|v| v.as_bool()).unwrap_or(true),
+            settings_open: false,
+            help_page: None,
+            help_search: String::new(),
+            help_syscheck: None,
+            templates_open: false,
+            templates: Vec::new(),
+            template_search: String::new(),
+            template_save_name: String::new(),
+            template_save_desc: String::new(),
+            template_save_tags: String::new(),
+            frame_cache: std::sync::Mutex::new((HashMap::new(), std::collections::VecDeque::new())),
+            engine_cache: None,
+            render_job: None,
         }
     }
 
@@ -3654,7 +7960,7 @@ impl NodeEditorScreen {
     /// single source of truth for both the Node Editor tab's preview
     /// and the Presets tab's preview/export (Phase 4 unification).
     pub fn last_result(&self) -> Option<&Buffer> {
-        self.last_result.as_ref()
+        self.last_result.as_deref()
     }
 
     /// The image loaded on the first Image Input node found in the
@@ -3678,12 +7984,36 @@ impl NodeEditorScreen {
     /// frame is applied unchanged to each one. No-op if the graph has no
     /// Image Input node.
     pub fn set_primary_source_image(&mut self, image: Buffer) {
+        // Also feed `Video Frame In` nodes, which read this instead of a
+        // per-node image.
+        self.video_current_frame = Some(image.clone());
+        // When the graph has a Video Frame In, Image Input nodes are stills
+        // (e.g. a datamosh keyframe) -- leave them alone.
+        let has_video_in = self
+            .state
+            .graph
+            .nodes
+            .iter()
+            .any(|(_, n)| n.user_data.template == EditorNodeTemplate::VideoFrameIn);
+        if has_video_in {
+            return;
+        }
+        // Image Inputs wired into a "keyframe" / "guide" port are stills,
+        // not the video source -- skip them.
+        let mut stills: HashSet<ene::NodeId> = HashSet::new();
+        for (_, n) in self.state.graph.nodes.iter() {
+            for port in ["keyframe", "guide"] {
+                if let Some(o) = n.get_input(port).ok().and_then(|i| self.state.graph.connections.get(i)) {
+                    stills.insert(self.state.graph.outputs[*o].node);
+                }
+            }
+        }
         if let Some((_, node)) = self
             .state
             .graph
             .nodes
             .iter_mut()
-            .find(|(_, node)| node.user_data.template == EditorNodeTemplate::ImageInput)
+            .find(|(id, node)| node.user_data.template == EditorNodeTemplate::ImageInput && !stills.contains(id))
         {
             node.user_data.image = Some(image);
         }
@@ -3698,7 +8028,7 @@ impl NodeEditorScreen {
     /// works fine off-screen.
     pub fn render_full(&mut self, ctx: &egui::Context) -> Option<Buffer> {
         self.reevaluate_scaled(ctx, 1);
-        self.last_result.clone()
+        self.last_result.as_deref().cloned()
     }
 
     /// Video mode (16d): extract `path`'s frames via ffmpeg and load the
@@ -3706,8 +8036,57 @@ impl NodeEditorScreen {
     /// real frame and then render the whole clip. Any previous video
     /// session's scratch files are cleaned up first. Errors surface in
     /// the status line rather than crashing.
+    /// Start loading a video in the background (`b` = the second video).
+    /// Progress shows in the Video panel; `poll_video_load` finishes it.
+    pub fn start_video_load(&mut self, b: bool, path: PathBuf) {
+        if let Some((mut old, _)) = self.video_load.take() {
+            old.cancel();
+        }
+        match crate::video::start_load(&path) {
+            Ok(job) => {
+                self.status = format!("Loading {}...", path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default());
+                self.video_error = None;
+                self.video_load = Some((job, b));
+            }
+            Err(e) => {
+                self.video_error = Some(e.clone());
+                self.status = e;
+            }
+        }
+    }
+
+    /// Check the background video load: show its first frame as soon as
+    /// it exists, and install the session when it's done.
+    fn poll_video_load(&mut self, ctx: &egui::Context) {
+        let Some((job, b)) = self.video_load.as_mut() else { return };
+        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        let b = *b;
+        if !b && !self.video_load_preview_shown {
+            if let Some(first) = job.first_frame() {
+                self.video_load_preview_shown = true;
+                self.load_working_frame_path(ctx, &first);
+                return;
+            }
+        }
+        let Some((job, _)) = self.video_load.as_mut() else { return };
+        let Some(result) = job.poll() else { return };
+        let path = job.input.clone();
+        self.video_load = None;
+        self.video_load_preview_shown = false;
+        if b {
+            self.load_video_b_result(ctx, path, result);
+        } else {
+            self.load_video_result(ctx, path, result);
+        }
+    }
+
     pub fn load_video(&mut self, ctx: &egui::Context, path: PathBuf) {
-        match crate::video::load(&path) {
+        let _ = ctx;
+        self.start_video_load(false, path);
+    }
+
+    fn load_video_result(&mut self, ctx: &egui::Context, path: PathBuf, result: Result<crate::video::VideoSession, String>) {
+        match result {
             Ok(session) => {
                 if let Some(prev) = self.video_session.take() {
                     crate::video::cleanup(&prev.work);
@@ -3716,14 +8095,19 @@ impl NodeEditorScreen {
                 let first = session.frames.first().cloned();
                 self.video_session = Some(session);
                 self.video_input_path = Some(path);
+                self.video_error = None;
                 self.video_frame = 0;
+                self.current_time = 0.0;
                 if let Some(frame) = first {
                     self.load_working_frame_path(ctx, &frame);
                 }
                 self.status =
                     format!("Loaded video ({count} frames). Set up the graph on this frame, then click \"Render Video\".");
             }
-            Err(e) => self.status = e,
+            Err(e) => {
+                self.video_error = Some(e.clone());
+                self.status = e;
+            }
         }
     }
 
@@ -3733,7 +8117,53 @@ impl NodeEditorScreen {
             return;
         };
         self.video_frame = idx;
+        // Advance keyframe time to match this frame's position in the clip.
+        let n = self.video_session.as_ref().map(|s| s.frames.len()).unwrap_or(1);
+        self.current_time = if n > 1 { idx as f32 / (n - 1) as f32 } else { 0.0 };
+        self.load_frame_b(idx);
+        // Scrubbing advances the timeline, so let Feedback nodes build
+        // their trail as you drag the working-frame slider.
+        self.advance_feedback = true;
         self.load_working_frame_path(ctx, &frame);
+    }
+
+    /// Load a second video and set it as the `Video Frame In B` source.
+    pub fn load_video_b(&mut self, ctx: &egui::Context, path: PathBuf) {
+        let _ = ctx;
+        self.start_video_load(true, path);
+    }
+
+    fn load_video_b_result(&mut self, ctx: &egui::Context, path: PathBuf, result: Result<crate::video::VideoSession, String>) {
+        match result {
+            Ok(session) => {
+                if let Some(prev) = self.video_session_b.take() {
+                    crate::video::cleanup(&prev.work);
+                }
+                let count = session.frames.len();
+                self.video_session_b = Some(session);
+                self.video_input_path_b = Some(path);
+                self.load_frame_b(self.video_frame);
+                self.reevaluate(ctx);
+                self.status = format!("Loaded second video ({count} frames) for Video Frame In B.");
+            }
+            Err(e) => {
+                self.video_error = Some(e.clone());
+                self.status = e;
+            }
+        }
+    }
+
+    /// Load frame `idx` (clamped) of the second video into the B source.
+    fn load_frame_b(&mut self, idx: usize) {
+        let Some(frame) = self.video_session_b.as_ref().and_then(|s| {
+            let i = idx.min(s.frames.len().saturating_sub(1));
+            s.frames.get(i).cloned()
+        }) else {
+            return;
+        };
+        if let Ok(img) = image::open(&frame) {
+            self.video_current_frame_b = Some(Buffer::from_dynamic_image(&img));
+        }
     }
 
     fn load_working_frame_path(&mut self, ctx: &egui::Context, frame: &std::path::Path) {
@@ -3744,49 +8174,6 @@ impl NodeEditorScreen {
             }
             Err(e) => self.status = format!("Couldn't load frame: {e}"),
         }
-    }
-
-    /// Render the current graph over every frame of the loaded video and
-    /// re-encode to `output` (audio copied from the source). Blocks until
-    /// done -- fine for a first version; the status line reports the
-    /// result. Returns the number of frames processed. Restores the
-    /// working-frame preview afterward so the editor looks unchanged.
-    pub fn render_video(&mut self, ctx: &egui::Context, output: &std::path::Path) -> Result<usize, String> {
-        let (work, fps, frames) = match &self.video_session {
-            Some(s) => (s.work.clone(), s.fps.clone(), s.frames.clone()),
-            None => return Err("No video loaded.".to_owned()),
-        };
-        let input = self
-            .video_input_path
-            .clone()
-            .ok_or_else(|| "No source video path.".to_owned())?;
-        let out_dir = work.join("out");
-        std::fs::create_dir_all(&out_dir).map_err(|e| format!("creating output-frames directory: {e}"))?;
-
-        let total = frames.len();
-        for (i, frame) in frames.iter().enumerate() {
-            let img = image::open(frame).map_err(|e| format!("reading frame {}: {e}", i + 1))?;
-            self.set_primary_source_image(Buffer::from_dynamic_image(&img));
-            let result = self.render_full(ctx).ok_or_else(|| {
-                format!(
-                    "frame {} of {total} didn't render to an image -- check the graph for a missing wire \
-                     or an active output that isn't an image.",
-                    i + 1
-                )
-            })?;
-            result
-                .to_rgba_image()
-                .save(out_dir.join(format!("out_{:06}.png", i + 1)))
-                .map_err(|e| format!("writing processed frame: {e}"))?;
-        }
-
-        crate::video::encode(&out_dir, &fps, &input, output)?;
-
-        // Restore the frame the user was working on.
-        if let Some(frame) = frames.get(self.video_frame).cloned() {
-            self.load_working_frame_path(ctx, &frame);
-        }
-        Ok(total)
     }
 
     /// Replace the current graph with the node chain that reproduces
@@ -3815,7 +8202,15 @@ impl NodeEditorScreen {
         source: Option<(Buffer, PathBuf)>,
         scale: u32,
     ) {
+        // Record the outgoing graph for undo, and keep its images
+        // reachable so undoing back to it restores them.
+        if !self.group_stack.is_empty() {
+            self.exit_group(ctx);
+        }
+        self.commit_history();
+        self.stash_all_runtime();
         self.state = ene::GraphEditorState::new(1.0);
+        self.engine_cache = None;
         self.active_output = None;
         self.result_texture = None;
         self.last_result = None;
@@ -3927,7 +8322,7 @@ impl NodeEditorScreen {
     /// finder uses, at a fixed canvas position, and register it in the
     /// editor's draw order (`node_order`) so it actually renders.
     fn add_node_from_template(&mut self, template: EditorNodeTemplate, pos: egui::Pos2) -> ene::NodeId {
-        let mut scratch_state = EditorUserState;
+        let mut scratch_state = EditorUserState::default();
         let label = template.node_graph_label(&mut scratch_state);
         let user_data = template.user_data(&mut scratch_state);
         let node_id = self.state.graph.add_node(label, user_data, |graph, node_id| {
@@ -4023,9 +8418,303 @@ impl NodeEditorScreen {
     /// `project.rs` for the format and what's deliberately left out
     /// (source image pixel data; just its path is stored).
     pub fn save_project(&self, path: &std::path::Path, source_image_path: Option<PathBuf>) -> std::io::Result<()> {
+        let project = self.to_project_root(source_image_path);
+        let json = serde_json::to_string_pretty(&project)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+        std::fs::write(path, json)
+    }
+
+    /// Build an in-memory `ProjectFile` of the current graph. With `only`,
+    /// just those nodes (and the connections *between* them) are included
+    /// -- that's what node groups, duplicate and delete are built on.
+    /// One node's `ProjectNode` record (its saved parameters), with
+    /// project-local index `idx`.
+    fn project_node_of(&self, idx: usize, editor_id: ene::NodeId) -> ProjectNode {
+        let node = &self.state.graph.nodes[editor_id];
+        let data = &node.user_data;
+        let pos = self
+            .state
+            .node_positions
+            .get(editor_id)
+            .copied()
+            .unwrap_or(egui::pos2(0.0, 0.0));
+        ProjectNode {
+            id: idx,
+            uid: data.uid,
+            template: data.template,
+            x: pos.x,
+            y: pos.y,
+            kernel_choice: data.kernel_choice,
+            bayer_size: data.bayer_size,
+            line_scale: data.line_scale,
+            warp_scale: data.warp_scale,
+            downscale_factor: data.downscale_factor,
+            upscale_factor: data.upscale_factor,
+            blend_mix: data.blend_mix,
+            quantize_levels: data.quantize_levels,
+            expression: data.expression.clone(),
+            solid_color: data.solid_color,
+            sample_use_point: data.sample_use_point,
+            sample_x: data.sample_x,
+            sample_y: data.sample_y,
+            sample_chunk_radius: data.sample_chunk_radius,
+            duotone_shadow: data.duotone_shadow,
+            duotone_highlight: data.duotone_highlight,
+            shift_r: data.shift_r,
+            shift_g: data.shift_g,
+            shift_b: data.shift_b,
+            pixel_sort_low: data.pixel_sort_low,
+            pixel_sort_high: data.pixel_sort_high,
+            pixel_sort_vertical: data.pixel_sort_vertical,
+            block_size: data.block_size,
+            block_max_offset: data.block_max_offset,
+            block_seed: data.block_seed,
+            noise_amount: data.noise_amount,
+            noise_seed: data.noise_seed,
+            composite_mode: data.composite_mode,
+            blur_radius: data.blur_radius,
+            sharpen_amount: data.sharpen_amount,
+            brightness: data.brightness,
+            contrast: data.contrast,
+            gamma_value: data.gamma_value,
+            hue_shift: data.hue_shift,
+            sat_mul: data.sat_mul,
+            val_mul: data.val_mul,
+            vignette_strength: data.vignette_strength,
+            vignette_radius: data.vignette_radius,
+            flip_rotate_mode: data.flip_rotate_mode,
+            gen_width: data.gen_width,
+            gen_height: data.gen_height,
+            gen_cell_size: data.gen_cell_size,
+            gen_vertical: data.gen_vertical,
+            gen_color_a: data.gen_color_a,
+            gen_color_b: data.gen_color_b,
+            stripes_angle: data.stripes_angle,
+            stripes_phase: data.stripes_phase,
+            stripes_spacing: data.stripes_spacing,
+            stripes_thickness: data.stripes_thickness,
+            stripes_hard_edge: data.stripes_hard_edge,
+            pattern_invert: data.pattern_invert,
+            pattern_binarize: data.pattern_binarize,
+            pattern_threshold: data.pattern_threshold,
+            pattern_contrast: data.pattern_contrast,
+            bars_softness: data.bars_softness,
+            warp_amount: data.warp_amount,
+            distort_scale: data.distort_scale,
+            scanline_spacing: data.scanline_spacing,
+            scanline_thickness: data.scanline_thickness,
+            scanline_strength: data.scanline_strength,
+            scanline_vertical: data.scanline_vertical,
+            pattern_cells_w: data.pattern_cells_w,
+            pattern_cells_h: data.pattern_cells_h,
+            number_value: data.number_value,
+            displace_x_strength: data.displace_x_strength,
+            displace_y_strength: data.displace_y_strength,
+            displace_amount: data.displace_amount,
+            cb_shadows: data.cb_shadows,
+            cb_midtones: data.cb_midtones,
+            cb_highlights: data.cb_highlights,
+            perspective_skew: data.perspective_skew,
+            bit_crush_bits: data.bit_crush_bits,
+            crop_x0: data.crop_x0,
+            crop_y0: data.crop_y0,
+            crop_x1: data.crop_x1,
+            crop_y1: data.crop_y1,
+            threshold_value: data.threshold_value,
+            palette_size: data.palette_size,
+            convert_from: data.convert_from,
+            convert_to: data.convert_to,
+            map_is_pattern: data.map_is_pattern,
+            color_grid_interval: data.color_grid_interval,
+            color_grid_brightness_mix: data.color_grid_brightness_mix,
+            mask_invert: data.mask_invert,
+            sensor_kind: data.sensor_kind,
+            sensor_area: data.sensor_area,
+            sensor_gain: data.sensor_gain,
+            sensor_gamma: data.sensor_gamma,
+            sensor_invert: data.sensor_invert,
+            field_kind: data.field_kind,
+            field_cx: data.field_cx,
+            field_cy: data.field_cy,
+            field_angle: data.field_angle,
+            field_phase: data.field_phase,
+            field_scale: data.field_scale,
+            mod_op: data.mod_op,
+            mod_a_const: data.mod_a_const,
+            mod_b_const: data.mod_b_const,
+            mod_mix: data.mod_mix,
+            show_modulation: data.show_modulation,
+            curve_points: data.curve_points.clone(),
+            contour_bands: data.contour_bands,
+            contour_thickness: data.contour_thickness,
+            contour_invert: data.contour_invert,
+            halftone_cell: data.halftone_cell,
+            halftone_angle: data.halftone_angle,
+            halftone_invert: data.halftone_invert,
+            chroma_amount: data.chroma_amount,
+            bloom_threshold: data.bloom_threshold,
+            bloom_intensity: data.bloom_intensity,
+            channel_kind: data.channel_kind,
+            join_mode: data.join_mode,
+            palette_preset: data.palette_preset,
+            cmyk_cell: data.cmyk_cell,
+            error_serpentine: data.error_serpentine,
+            flow_spacing: data.flow_spacing,
+            flow_length: data.flow_length,
+            flow_invert: data.flow_invert,
+            ascii_cell: data.ascii_cell,
+            ascii_invert: data.ascii_invert,
+            jpeg_quality: data.jpeg_quality,
+            jpeg_block_shift: data.jpeg_block_shift,
+            jpeg_corruption: data.jpeg_corruption,
+            jpeg_seed: data.jpeg_seed,
+            line_spacing: data.line_spacing,
+            line_thickness: data.line_thickness,
+            line_amount: data.line_amount,
+            line_vertical: data.line_vertical,
+            line_invert: data.line_invert,
+            line_dot_spacing: data.line_dot_spacing,
+            line_noise_amount: data.line_noise_amount,
+            line_noise_length: data.line_noise_length,
+            line_noise_speed: data.line_noise_speed,
+            line_noise_spike: data.line_noise_spike,
+            line_noise_seed: data.line_noise_seed,
+            bypassed: data.bypassed,
+            effect_mask_invert: data.effect_mask_invert,
+            effect_mask_feather: data.effect_mask_feather,
+            effect_mask_amount: data.effect_mask_amount,
+            switch_use_b: data.switch_use_b,
+            tone_curve_points: data.tone_curve_points.clone(),
+            tone_channel: data.tone_channel,
+            halftone_shape: data.halftone_shape,
+            warp_cx: data.warp_cx,
+            warp_cy: data.warp_cy,
+            polar_to_polar: data.polar_to_polar,
+            kaleido_segments: data.kaleido_segments,
+            kaleido_angle: data.kaleido_angle,
+            twirl_strength: data.twirl_strength,
+            twirl_radius: data.twirl_radius,
+            temporal_scale: data.temporal_scale,
+            temporal_seed: data.temporal_seed,
+            temporal_speed: data.temporal_speed,
+            feedback_decay: data.feedback_decay,
+            feedback_mode: data.feedback_mode,
+            mosh_block: data.mosh_block,
+            mosh_search: data.mosh_search,
+            mosh_amplify: data.mosh_amplify,
+            mosh_residual: data.mosh_residual,
+            mosh_heal: data.mosh_heal,
+            mosh_start: data.mosh_start,
+            mosh_refresh: data.mosh_refresh,
+            modmix_mode: data.modmix_mode,
+            modmix_amount: data.modmix_amount,
+            modmix_invert: data.modmix_invert,
+            sig_op: data.sig_op,
+            sig_depth: data.sig_depth,
+            sig_freq: data.sig_freq,
+            sig_angle: data.sig_angle,
+            xfer_mode: data.xfer_mode,
+            xfer_amount: data.xfer_amount,
+            xfer_radius: data.xfer_radius,
+            lfo_shape: data.lfo_shape,
+            lfo_rate: data.lfo_rate,
+            lfo_phase: data.lfo_phase,
+            lfo_duty: data.lfo_duty,
+            lfo_min: data.lfo_min,
+            lfo_max: data.lfo_max,
+            lfo_seed: data.lfo_seed,
+            beat_sensitivity: data.beat_sensitivity,
+            beat_min_gap: data.beat_min_gap,
+            beat_use_bpm: data.beat_use_bpm,
+            beat_bpm: data.beat_bpm,
+            beat_attack: data.beat_attack,
+            beat_decay: data.beat_decay,
+            stats_kind: data.stats_kind,
+            stats_gain: data.stats_gain,
+            stats_invert: data.stats_invert,
+            slit_mode: data.slit_mode,
+            slit_depth: data.slit_depth,
+            slit_block: data.slit_block,
+            slit_smooth: data.slit_smooth,
+            vhs_bleed: data.vhs_bleed,
+            vhs_tracking: data.vhs_tracking,
+            vhs_noise: data.vhs_noise,
+            vhs_wobble: data.vhs_wobble,
+            vhs_fade: data.vhs_fade,
+            vhs_seed: data.vhs_seed,
+            pattern_equalize: data.pattern_equalize,
+            group_project: data.group_project.as_ref().map(|p| Box::new((**p).clone())),
+            group_name: data.group_name.clone(),
+            group_knobs: data.group_knobs,
+            knob_index: data.knob_index,
+            knob_value: data.knob_value,
+            drivers: data.drivers.clone(),
+            picker_source_b: data.picker_source_b,
+            picker_relative: data.picker_relative,
+            picker_frame: data.picker_frame,
+            video_trim_start: data.video_trim_start,
+            video_trim_end: data.video_trim_end,
+            mask_shape: data.mask_shape,
+            mask_cx: data.mask_cx,
+            mask_cy: data.mask_cy,
+            mask_w: data.mask_w,
+            mask_h: data.mask_h,
+            mask_angle: data.mask_angle,
+            mask_feather: data.mask_feather,
+            shape_invert: data.shape_invert,
+            paint_soft: data.paint_soft,
+            paint_brush: data.paint_brush,
+            paint_invert: data.paint_invert,
+            live_w: data.live_w,
+            live_h: data.live_h,
+            live_fps: data.live_fps,
+            paint_strokes: data.paint_strokes.clone(),
+            script_r: data.script_r.clone(),
+            script_g: data.script_g.clone(),
+            script_b: data.script_b.clone(),
+            live_device: data.live_device.clone(),
+            ctrl_key: data.ctrl_key.clone(),
+            jitter_band: data.jitter_band,
+            jitter_amount: data.jitter_amount,
+            jitter_flicker: data.jitter_flicker,
+            jitter_hold: data.jitter_hold,
+            jitter_seed: data.jitter_seed,
+            fx: data.fx,
+            fx_text: data.fx_text.clone(),
+            pal_count: data.pal_count,
+            pal_bits: data.pal_bits,
+            pal_live: data.pal_live,
+            temporal_pattern: data.temporal_pattern,
+            pal_colors: data.pal_colors.clone(),
+            pal_locks: data.pal_locks.clone(),
+            rand_locks: data.rand_locks.clone(),
+            collapsed: data.collapsed,
+            noise_kind: data.noise_kind,
+            noise_scale: data.noise_scale,
+            noise_octaves: data.noise_octaves,
+            noise_gen_seed: data.noise_gen_seed,
+            noise_speed: data.noise_speed,
+            ramp_stops: data.ramp_stops.clone(),
+            lut_path: data.lut_path.clone(),
+            lut_mix: data.lut_mix,
+            audio_path: data.audio_path.clone(),
+            audio_band: data.audio_band,
+            audio_gain: data.audio_gain,
+            audio_smooth: data.audio_smooth,
+            audio_floor: data.audio_floor,
+            audio_for_export: data.audio_for_export,
+        }
+    }
+
+    pub fn to_project(&self, source_image_path: Option<PathBuf>, only: Option<&HashSet<ene::NodeId>>) -> ProjectFile {
         let mut id_index: HashMap<ene::NodeId, usize> = HashMap::new();
         let mut ordered_ids: Vec<ene::NodeId> = Vec::new();
         for (editor_id, _node) in self.state.graph.nodes.iter() {
+            if let Some(filter) = only {
+                if !filter.contains(&editor_id) {
+                    continue;
+                }
+            }
             id_index.insert(editor_id, ordered_ids.len());
             ordered_ids.push(editor_id);
         }
@@ -4036,124 +8725,7 @@ impl NodeEditorScreen {
         for (idx, &editor_id) in ordered_ids.iter().enumerate() {
             let node = &self.state.graph.nodes[editor_id];
             let data = &node.user_data;
-            // `node_positions` is keyed the same slotmap-ID way as
-            // `graph.nodes`/`graph.outputs` elsewhere in this file (both
-            // confirmed to index by owned `NodeId`, not `&NodeId`, in
-            // `connect()`/`resolve_input()`), so `get` takes `editor_id`
-            // by value here too.
-            let pos = self
-                .state
-                .node_positions
-                .get(editor_id)
-                .copied()
-                .unwrap_or(egui::pos2(0.0, 0.0));
-
-            nodes.push(ProjectNode {
-                id: idx,
-                template: data.template,
-                x: pos.x,
-                y: pos.y,
-                kernel_choice: data.kernel_choice,
-                bayer_size: data.bayer_size,
-                line_scale: data.line_scale,
-                warp_scale: data.warp_scale,
-                downscale_factor: data.downscale_factor,
-                upscale_factor: data.upscale_factor,
-                blend_mix: data.blend_mix,
-                quantize_levels: data.quantize_levels,
-                expression: data.expression.clone(),
-                solid_color: data.solid_color,
-                sample_use_point: data.sample_use_point,
-                sample_x: data.sample_x,
-                sample_y: data.sample_y,
-                sample_chunk_radius: data.sample_chunk_radius,
-                duotone_shadow: data.duotone_shadow,
-                duotone_highlight: data.duotone_highlight,
-                shift_r: data.shift_r,
-                shift_g: data.shift_g,
-                shift_b: data.shift_b,
-                pixel_sort_low: data.pixel_sort_low,
-                pixel_sort_high: data.pixel_sort_high,
-                pixel_sort_vertical: data.pixel_sort_vertical,
-                block_size: data.block_size,
-                block_max_offset: data.block_max_offset,
-                block_seed: data.block_seed,
-                noise_amount: data.noise_amount,
-                noise_seed: data.noise_seed,
-                composite_mode: data.composite_mode,
-                blur_radius: data.blur_radius,
-                sharpen_amount: data.sharpen_amount,
-                brightness: data.brightness,
-                contrast: data.contrast,
-                gamma_value: data.gamma_value,
-                hue_shift: data.hue_shift,
-                sat_mul: data.sat_mul,
-                val_mul: data.val_mul,
-                vignette_strength: data.vignette_strength,
-                vignette_radius: data.vignette_radius,
-                flip_rotate_mode: data.flip_rotate_mode,
-                gen_width: data.gen_width,
-                gen_height: data.gen_height,
-                gen_cell_size: data.gen_cell_size,
-                gen_vertical: data.gen_vertical,
-                gen_color_a: data.gen_color_a,
-                gen_color_b: data.gen_color_b,
-                stripes_angle: data.stripes_angle,
-                stripes_phase: data.stripes_phase,
-                stripes_spacing: data.stripes_spacing,
-                stripes_thickness: data.stripes_thickness,
-                stripes_hard_edge: data.stripes_hard_edge,
-                pattern_invert: data.pattern_invert,
-                pattern_binarize: data.pattern_binarize,
-                pattern_threshold: data.pattern_threshold,
-                pattern_contrast: data.pattern_contrast,
-                bars_softness: data.bars_softness,
-                warp_amount: data.warp_amount,
-                distort_scale: data.distort_scale,
-                scanline_spacing: data.scanline_spacing,
-                scanline_thickness: data.scanline_thickness,
-                scanline_strength: data.scanline_strength,
-                scanline_vertical: data.scanline_vertical,
-                pattern_cells_w: data.pattern_cells_w,
-                pattern_cells_h: data.pattern_cells_h,
-                number_value: data.number_value,
-                displace_x_strength: data.displace_x_strength,
-                displace_y_strength: data.displace_y_strength,
-                displace_amount: data.displace_amount,
-                cb_shadows: data.cb_shadows,
-                cb_midtones: data.cb_midtones,
-                cb_highlights: data.cb_highlights,
-                perspective_skew: data.perspective_skew,
-                bit_crush_bits: data.bit_crush_bits,
-                crop_x0: data.crop_x0,
-                crop_y0: data.crop_y0,
-                crop_x1: data.crop_x1,
-                crop_y1: data.crop_y1,
-                threshold_value: data.threshold_value,
-                palette_size: data.palette_size,
-                convert_from: data.convert_from,
-                convert_to: data.convert_to,
-                map_is_pattern: data.map_is_pattern,
-                color_grid_interval: data.color_grid_interval,
-                color_grid_brightness_mix: data.color_grid_brightness_mix,
-                mask_invert: data.mask_invert,
-                sensor_kind: data.sensor_kind,
-                sensor_area: data.sensor_area,
-                sensor_gain: data.sensor_gain,
-                sensor_gamma: data.sensor_gamma,
-                sensor_invert: data.sensor_invert,
-                field_kind: data.field_kind,
-                field_cx: data.field_cx,
-                field_cy: data.field_cy,
-                field_angle: data.field_angle,
-                field_phase: data.field_phase,
-                field_scale: data.field_scale,
-                mod_op: data.mod_op,
-                mod_a_const: data.mod_a_const,
-                mod_b_const: data.mod_b_const,
-                mod_mix: data.mod_mix,
-                show_modulation: data.show_modulation,
-            });
+            nodes.push(self.project_node_of(idx, editor_id));
 
             // Walk this node's fixed input ports (from `ports()`, the
             // same table `build_node` used to create them) rather than
@@ -4190,25 +8762,2942 @@ impl NodeEditorScreen {
 
         let active_output = self.active_output.and_then(|id| id_index.get(&id).copied());
 
-        let project = ProjectFile {
+        ProjectFile {
             version: ProjectFile::CURRENT_VERSION,
             source_image_path,
             active_output,
             nodes,
             connections,
-        };
-
-        let json = serde_json::to_string_pretty(&project)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
-        std::fs::write(path, json)
+            linear_dither: self.linear_dither,
+            soundtrack_path: self.soundtrack.as_ref().map(|(p, _)| p.clone()),
+        }
     }
 
     /// Load a `ProjectFile` from `path`, replacing the current graph.
     /// Returns the project's source image path (if any) on success, so
     /// the caller (`DitherApp`) can keep its own Presets-mode state in
     /// sync -- see `primary_source_image` for the pixel data itself.
+    /// The current timeline position in seconds (for audio-reactive
+    /// nodes): the in-progress animation's length if one is rendering,
+    /// else the loaded video's length, else `fallback` (the audio's own
+    /// length), times the 0..1 `current_time`.
+    fn timeline_seconds(&self, fallback: Option<f32>) -> f32 {
+        let total = self
+            .timeline_override_secs
+            .or_else(|| self.video_session.as_ref().map(crate::video::session_duration_secs))
+            .or(fallback)
+            .unwrap_or(0.0);
+        self.current_time * total
+    }
+
+    /// The audio file of the first Audio Reactive node marked as the
+    /// export soundtrack, if any.
+    fn export_soundtrack(&self) -> Option<PathBuf> {
+        self.state
+            .graph
+            .nodes
+            .iter()
+            .find(|(_, n)| {
+                matches!(n.user_data.template, EditorNodeTemplate::AudioReactive | EditorNodeTemplate::BeatPulse)
+                    && n.user_data.audio_for_export
+                    && n.user_data.audio_path.is_some()
+            })
+            .and_then(|(_, n)| n.user_data.audio_path.clone())
+            .or_else(|| self.soundtrack.as_ref().map(|(p, _)| p.clone()))
+    }
+
+    /// Start rendering the loaded video through the graph to `output`
+    /// (see `RenderJob`; progress shows in the Video panel).
+    pub fn start_video_render(&mut self, output: PathBuf) -> Result<(), String> {
+        if !self.group_stack.is_empty() {
+            return Err("Leave the group first (Back to parent / Esc), then render.".to_owned());
+        }
+        if self.render_job.is_some() {
+            return Err("A render is already running.".to_owned());
+        }
+        let (fps, frames) = match &self.video_session {
+            Some(s) => (s.fps.clone(), s.frames.clone()),
+            None => return Err("No video loaded.".to_owned()),
+        };
+        let input = self.video_input_path.clone().ok_or_else(|| "No source video path.".to_owned())?;
+        let first = frames.first().ok_or_else(|| "The video has no frames.".to_owned())?;
+        let (w, h) = image::image_dimensions(first).map_err(|e| format!("reading frame size: {e}"))?;
+        let decoder = crate::video::FrameDecoder::start(&input, w, h)?;
+        let out_fps = if self.export_fps > 0.0 { format!("{}", self.export_fps) } else { fps.clone() };
+        // An Audio Reactive "Soundtrack" replaces the video's own audio.
+        let audio = Some(self.export_soundtrack().unwrap_or(input));
+        self.reset_feedback_trails();
+        let (first, last) = self.video_range().unwrap_or((0, frames.len().saturating_sub(1)));
+        let total = last + 1 - first;
+        let audio_offset = (first as f64 / crate::video::fps_value(&fps).max(1.0)) as f32;
+        self.render_job = Some(RenderJob {
+            first,
+            audio_offset,
+            kind: RenderJobKind::Video { decoder, frames, in_fps: fps },
+            output,
+            out_fps,
+            audio,
+            next: 0,
+            total,
+            saved_time: self.current_time,
+            restored: false,
+            started: std::time::Instant::now(),
+            stream: None,
+            encoder: None,
+            cancel: false,
+        });
+        Ok(())
+    }
+
+    /// Start rendering an animation of the current still: the timeline
+    /// sweeps 0 -> 1 over `anim_frames` frames (so Curves, Noise speed,
+    /// Temporal Noise, Feedback and Audio Reactive all animate); saved as
+    /// MP4 (with the Audio Reactive soundtrack, if set) or animated GIF.
+    pub fn start_animation_render(&mut self, output: PathBuf) -> Result<(), String> {
+        if !self.group_stack.is_empty() {
+            return Err("Leave the group first (Back to parent / Esc), then render.".to_owned());
+        }
+        if self.render_job.is_some() {
+            return Err("A render is already running.".to_owned());
+        }
+        let n = self.anim_frames.max(2) as usize;
+        let fps = self.anim_fps.clamp(1.0, 240.0);
+        let is_gif = output
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("gif"))
+            .unwrap_or(false);
+        self.reset_feedback_trails();
+        self.timeline_override_secs = Some(n as f32 / fps);
+        let audio = if is_gif { None } else { self.export_soundtrack() };
+        self.render_job = Some(RenderJob {
+            first: 0,
+            audio_offset: 0.0,
+            kind: RenderJobKind::Animation { fps, is_gif, gif_frames: Vec::new() },
+            output,
+            out_fps: format!("{fps}"),
+            audio,
+            next: 0,
+            total: n,
+            saved_time: self.current_time,
+            restored: false,
+            started: std::time::Instant::now(),
+            stream: None,
+            encoder: None,
+            cancel: false,
+        });
+        Ok(())
+    }
+
+    fn reset_feedback_trails(&mut self) {
+        reset_stateful(&mut self.state.graph);
+        for (_, (_, sub)) in self.group_subs.iter_mut() {
+            reset_stateful(&mut sub.graph);
+        }
+        self.group_state_gen = self.group_state_gen.wrapping_add(1);
+    }
+
+    /// The current timeline frame number (render frame while rendering,
+    /// else the working video frame, else the animate-a-still position).
+    fn timeline_frame(&self) -> u32 {
+        if let Some(f) = self.render_frame {
+            return f;
+        }
+        if self.video_session.is_some() {
+            return self.video_frame as u32;
+        }
+        let n = self.anim_frames.max(2);
+        (self.current_time.clamp(0.0, 1.0) * (n - 1) as f32).round() as u32
+    }
+
+    /// Advance the running render job, if any (called once per UI frame).
+    fn pump_render_job(&mut self, ctx: &egui::Context) {
+        let Some(mut job) = self.render_job.take() else {
+            return;
+        };
+        ctx.request_repaint();
+
+        // Final phase: waiting on the encoder thread.
+        if let Some(handle) = job.encoder.take() {
+            if !handle.is_finished() {
+                job.encoder = Some(handle);
+                self.render_job = Some(job);
+                return;
+            }
+            let result = handle.join().unwrap_or_else(|_| Err("the encoder thread crashed".to_owned()));
+            let total = job.total;
+            self.finish_render_job(ctx, &mut job, result.map(|_| total));
+            return;
+        }
+        if job.cancel {
+            self.finish_render_job(ctx, &mut job, Err("cancelled".to_owned()));
+            return;
+        }
+
+        // Render frames for up to ~40 ms of this UI frame.
+        let budget = std::time::Instant::now();
+        while job.next < job.total {
+            match self.render_job_frame(ctx, &mut job) {
+                Ok(true) => job.next += 1,
+                // The source ran out early: finish with what we have.
+                Ok(false) => job.total = job.next,
+                Err(e) => {
+                    self.finish_render_job(ctx, &mut job, Err(e));
+                    return;
+                }
+            }
+            if budget.elapsed() > std::time::Duration::from_millis(40) {
+                break;
+            }
+        }
+        if job.next >= job.total {
+            self.restore_after_render(ctx, &mut job);
+            let handle = match job.stream.take() {
+                Some(stream) => stream.finish(),
+                None => match &mut job.kind {
+                    RenderJobKind::Animation { is_gif: true, gif_frames, .. } if !gif_frames.is_empty() => {
+                        let frames = std::mem::take(gif_frames);
+                        let output = job.output.clone();
+                        std::thread::spawn(move || crate::gif_io::encode_animated_gif(&output, &frames))
+                    }
+                    _ => std::thread::spawn(|| Err("no frames were rendered".to_owned())),
+                },
+            };
+            job.encoder = Some(handle);
+        }
+        self.render_job = Some(job);
+    }
+
+    /// Render frame `job.next` and store it.
+    /// Render frame `job.next` and hand it to the encoder. `Ok(false)` means
+    /// the source video ended before the expected frame count.
+    fn render_job_frame(&mut self, ctx: &egui::Context, job: &mut RenderJob) -> Result<bool, String> {
+        let (i, total) = (job.next, job.total);
+        let global = job.first + i;
+        self.current_time = if total > 1 { i as f32 / (total - 1) as f32 } else { 0.0 };
+        self.render_frame = Some(global as u32);
+        let in_fps = match &mut job.kind {
+            RenderJobKind::Video { decoder, in_fps, frames } => {
+                // Timeline position is the source frame's place in the clip.
+                let n = frames.len();
+                self.current_time = if n > 1 { global as f32 / (n - 1) as f32 } else { 0.0 };
+                if i == 0 {
+                    // Skip to the trim start.
+                    for _ in 0..job.first {
+                        if decoder.next_frame()?.is_none() {
+                            return Ok(false);
+                        }
+                    }
+                }
+                let Some(source) = decoder.next_frame()? else {
+                    return Ok(false);
+                };
+                self.load_frame_b(global);
+                self.set_primary_source_image(source);
+                in_fps.clone()
+            }
+            RenderJobKind::Animation { fps, .. } => format!("{fps}"),
+        };
+        // Each frame advances the timeline, so Feedback trails build up.
+        self.advance_feedback = true;
+        self.reevaluate_scaled(ctx, self.render_downscale.max(1));
+        let frame = self.last_result.as_deref().cloned().ok_or_else(|| {
+            format!(
+                "frame {} of {total} didn't render to an image -- check the graph for a missing wire or an \
+                 active output that isn't an image.",
+                i + 1
+            )
+        })?;
+        if let RenderJobKind::Animation { is_gif: true, gif_frames, fps } = &mut job.kind {
+            gif_frames.push((frame, (100.0 / *fps).round().max(1.0) as u16));
+            return Ok(true);
+        }
+        if job.stream.is_none() {
+            job.stream = Some(crate::video::FrameEncoder::start(
+                frame.width,
+                frame.height,
+                &in_fps,
+                &job.out_fps,
+                job.audio.as_deref(),
+                job.audio_offset,
+                &job.output,
+            )?);
+        }
+        let Some(stream) = job.stream.as_ref() else {
+            return Err("encoder unavailable".to_owned());
+        };
+        if (frame.width, frame.height) != stream.size() {
+            return Err(format!(
+                "the output size changed mid-render ({}x{} -> {}x{}); every frame must be the same size",
+                stream.size().0,
+                stream.size().1,
+                frame.width,
+                frame.height
+            ));
+        }
+        if stream.push(frame.pixels).is_err() {
+            // The encoder died: surface its own error message.
+            let msg = match job.stream.take().map(|s| s.finish().join()) {
+                Some(Ok(Err(e))) => e,
+                _ => "the encoder stopped unexpectedly".to_owned(),
+            };
+            return Err(msg);
+        }
+        Ok(true)
+    }
+
+    /// Put the editor back how it was before the render started.
+    fn restore_after_render(&mut self, ctx: &egui::Context, job: &mut RenderJob) {
+        if job.restored {
+            return;
+        }
+        job.restored = true;
+        self.timeline_override_secs = None;
+        self.render_frame = None;
+        self.current_time = job.saved_time;
+        self.advance_feedback = false;
+        match &job.kind {
+            RenderJobKind::Video { frames, .. } => {
+                if let Some(frame) = frames.get(self.video_frame).cloned() {
+                    self.load_frame_b(self.video_frame);
+                    self.load_working_frame_path(ctx, &frame);
+                }
+            }
+            RenderJobKind::Animation { .. } => self.reevaluate(ctx),
+        }
+    }
+
+    fn finish_render_job(&mut self, ctx: &egui::Context, job: &mut RenderJob, result: Result<usize, String>) {
+        self.restore_after_render(ctx, job);
+        if result.is_err() {
+            // Close out a half-written file and remove it.
+            if let Some(stream) = job.stream.take() {
+                let _ = stream.finish().join();
+            }
+            let _ = std::fs::remove_file(&job.output);
+        }
+        let secs = job.started.elapsed().as_secs_f32();
+        self.status = match result {
+            Ok(n) => format!(
+                "Rendered {n} frames to {} in {secs:.1}s ({} encoder)",
+                job.output.display(),
+                crate::video::encoder_label()
+            ),
+            Err(e) => format!("Render stopped: {e}"),
+        };
+    }
+
+    /// Run every image in a chosen folder through the current graph and
+    /// save the results (PNG, `<name>_dithered.png`) to another folder.
+    /// Returns a status message, or `None` if the user cancelled.
+    pub fn batch_process(&mut self, ctx: &egui::Context) -> Option<String> {
+        let input_dir = rfd::FileDialog::new().set_title("Folder of images to process").pick_folder()?;
+        let output_dir = rfd::FileDialog::new().set_title("Folder to save the results into").pick_folder()?;
+        const EXTS: [&str; 7] = ["png", "jpg", "jpeg", "bmp", "tif", "tiff", "webp"];
+        let mut files: Vec<PathBuf> = match std::fs::read_dir(&input_dir) {
+            Ok(rd) => rd
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| {
+                    p.extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| EXTS.contains(&e.to_ascii_lowercase().as_str()))
+                        .unwrap_or(false)
+                })
+                .collect(),
+            Err(e) => return Some(format!("Couldn't read {}: {e}", input_dir.display())),
+        };
+        files.sort();
+        if files.is_empty() {
+            return Some(format!("No images found in {}", input_dir.display()));
+        }
+
+        let input_id = self
+            .state
+            .graph
+            .nodes
+            .iter()
+            .find(|(_, n)| n.user_data.template == EditorNodeTemplate::ImageInput)
+            .map(|(id, _)| id);
+        let old_image = input_id
+            .and_then(|id| self.state.graph.nodes.get(id))
+            .map(|n| n.user_data.image.clone());
+        let old_frame = self.video_current_frame.clone();
+
+        let (mut done, mut failed) = (0usize, 0usize);
+        for file in &files {
+            let Ok(img) = image::open(file) else {
+                failed += 1;
+                continue;
+            };
+            let buf = Buffer::from_dynamic_image(&img);
+            if let Some(n) = input_id.and_then(|id| self.state.graph.nodes.get_mut(id)) {
+                n.user_data.image = Some(buf.clone());
+            }
+            self.video_current_frame = Some(buf);
+            let stem = file.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "image".to_owned());
+            match self.render_full(ctx) {
+                Some(out) if out.to_rgba_image().save(output_dir.join(format!("{stem}_dithered.png"))).is_ok() => done += 1,
+                _ => failed += 1,
+            }
+        }
+
+        if let (Some(id), Some(old)) = (input_id, old_image) {
+            if let Some(n) = self.state.graph.nodes.get_mut(id) {
+                n.user_data.image = old;
+            }
+        }
+        self.video_current_frame = old_frame;
+        self.reevaluate(ctx);
+        Some(format!(
+            "Batch: saved {done} image(s) to {}{}",
+            output_dir.display(),
+            if failed > 0 { format!(" ({failed} failed)") } else { String::new() }
+        ))
+    }
+
+    /// Bake the active output's color transform to a `.cube` LUT: run a
+    /// 33-point identity color lattice through the graph in place of the
+    /// source image, read the colors back, and write them as a 3D LUT.
+    pub fn bake_lut(&mut self, ctx: &egui::Context) {
+        let Some(path) = rfd::FileDialog::new()
+            .set_file_name("baked_look.cube")
+            .add_filter("Cube LUT", &["cube"])
+            .save_file()
+        else {
+            return;
+        };
+        const N: u32 = 33;
+        let lattice = dither_core::dither::lut::identity_lattice(N);
+        // Swap the lattice in as the source (Image Input and Video Frame In)...
+        let input_id = self
+            .state
+            .graph
+            .nodes
+            .iter()
+            .find(|(_, n)| n.user_data.template == EditorNodeTemplate::ImageInput)
+            .map(|(id, _)| id);
+        let old_image = input_id
+            .and_then(|id| self.state.graph.nodes.get_mut(id))
+            .map(|n| n.user_data.image.replace(lattice.clone()));
+        let old_frame = self.video_current_frame.replace(lattice);
+        let out = self.render_full(ctx);
+        // ...then put everything back.
+        if let (Some(id), Some(old)) = (input_id, old_image) {
+            if let Some(n) = self.state.graph.nodes.get_mut(id) {
+                n.user_data.image = old;
+            }
+        }
+        self.video_current_frame = old_frame;
+        self.reevaluate(ctx);
+
+        match out.and_then(|b| dither_core::dither::lut::lattice_to_cube(&b, N, "Dither app baked look")) {
+            Some(text) => match std::fs::write(&path, text) {
+                Ok(()) => self.status = format!("Baked a {N}-point LUT to {}", path.display()),
+                Err(e) => self.status = format!("Couldn't write LUT: {e}"),
+            },
+            None => {
+                self.status = "Couldn't bake a LUT: the active output must be the same size as its input \
+                               (no crop/tile/rotate/generators in the chain) -- a LUT only captures \
+                               per-pixel color changes."
+                    .to_owned()
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------
+    // Undo / redo, delete, duplicate, node groups (Batch 4)
+    // ---------------------------------------------------------------
+
+    /// Move every node's runtime data into `runtime_stash` (call right
+    /// before replacing `self.state` wholesale, e.g. loading a preset).
+    fn stash_all_runtime(&mut self) {
+        let mut taken: Vec<(u64, RuntimeData)> = Vec::new();
+        for (_, node) in self.state.graph.nodes.iter_mut() {
+            let d = &mut node.user_data;
+            taken.push((
+                d.uid,
+                (d.image.take(), d.image_path.take(), d.gif_frames.take(), d.gif_frame_index, d.feedback_prev.take()),
+            ));
+        }
+        for (uid, data) in taken {
+            self.stash_put(uid, data);
+        }
+    }
+
+    /// Keep `data` for `uid` in the stash, skipping empty entries and
+    /// evicting the oldest beyond a small cap so the stash can never grow
+    /// without bound (these can be full-size images).
+    fn stash_put(&mut self, uid: u64, data: RuntimeData) {
+        if data.0.is_none() && data.2.is_none() && data.4.is_none() {
+            return;
+        }
+        const MAX_STASHED: usize = 6;
+        if self.runtime_stash.insert(uid, data).is_none() {
+            self.runtime_stash_order.push_back(uid);
+        }
+        while self.runtime_stash_order.len() > MAX_STASHED {
+            if let Some(old) = self.runtime_stash_order.pop_front() {
+                self.runtime_stash.remove(&old);
+            }
+        }
+    }
+
+    fn snapshot_json(&self) -> String {
+        serde_json::to_string(&self.to_project(None, None)).unwrap_or_default()
+    }
+
+    /// Record the current graph as an undo step if it changed since the
+    /// last commit (the very first call just establishes the baseline).
+    fn commit_history(&mut self) {
+        let snap = self.snapshot_json();
+        match &self.committed {
+            None => self.committed = Some(snap),
+            Some(prev) if *prev == snap => {}
+            Some(_) => {
+                if let Some(prev) = self.committed.replace(snap) {
+                    self.undo_stack.push(prev);
+                }
+                const MAX_UNDO: usize = 100;
+                if self.undo_stack.len() > MAX_UNDO {
+                    self.undo_stack.remove(0);
+                }
+                self.redo_stack.clear();
+            }
+        }
+        self.history_dirty = false;
+        self.history_last_check = std::time::Instant::now();
+    }
+
+    /// Forget all history (a new document was opened).
+    pub fn reset_history(&mut self) {
+        self.runtime_stash.clear();
+        self.runtime_stash_order.clear();
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.committed = None;
+        self.history_dirty = true;
+    }
+
+    fn restore_snapshot(&mut self, ctx: &egui::Context, json: &str) {
+        if let Ok(project) = serde_json::from_str::<ProjectFile>(json) {
+            self.apply_project(ctx, &project, true, false);
+        }
+        // Re-baseline from the actual restored state so a tiny encoding
+        // difference can never register as a "new edit" (which would
+        // wipe the redo stack).
+        self.committed = Some(self.snapshot_json());
+        self.history_dirty = false;
+    }
+
+    pub fn undo(&mut self, ctx: &egui::Context) {
+        self.commit_history();
+        let Some(prev) = self.undo_stack.pop() else {
+            self.status = "Nothing to undo.".to_owned();
+            return;
+        };
+        if let Some(cur) = self.committed.take() {
+            self.redo_stack.push(cur);
+        }
+        self.restore_snapshot(ctx, &prev);
+        self.status = format!("Undo ({} more)", self.undo_stack.len());
+    }
+
+    pub fn redo(&mut self, ctx: &egui::Context) {
+        self.commit_history();
+        let Some(next) = self.redo_stack.pop() else {
+            self.status = "Nothing to redo.".to_owned();
+            return;
+        };
+        if let Some(cur) = self.committed.take() {
+            self.undo_stack.push(cur);
+        }
+        self.restore_snapshot(ctx, &next);
+        self.status = format!("Redo ({} more)", self.redo_stack.len());
+    }
+
+    /// Currently selected nodes that still exist in the graph.
+    fn selected_existing(&self) -> HashSet<ene::NodeId> {
+        self.state
+            .selected_nodes
+            .iter()
+            .copied()
+            .filter(|id| self.state.graph.nodes.get(*id).is_some())
+            .collect()
+    }
+
+    /// Delete every selected node (and its wires) in one undoable step.
+    pub fn delete_selected(&mut self, ctx: &egui::Context) {
+        let sel = self.selected_existing();
+        if sel.is_empty() {
+            self.status = "Select node(s) to delete (click, or drag a box around them).".to_owned();
+            return;
+        }
+        self.commit_history();
+        let keep: HashSet<ene::NodeId> = self
+            .state
+            .graph
+            .nodes
+            .iter()
+            .map(|(id, _)| id)
+            .filter(|id| !sel.contains(id))
+            .collect();
+        let project = self.to_project(None, Some(&keep));
+        self.apply_project(ctx, &project, true, false);
+        self.history_dirty = true;
+        self.status = format!("Deleted {} node(s). Cmd/Ctrl+Z to undo.", sel.len());
+    }
+
+    /// Duplicate the selected nodes (with the wires *between* them),
+    /// offset slightly, and select the copies.
+    pub fn duplicate_selected(&mut self, ctx: &egui::Context) {
+        let sel = self.selected_existing();
+        if sel.is_empty() {
+            self.status = "Select node(s) to duplicate.".to_owned();
+            return;
+        }
+        let group = self.to_project(None, Some(&sel));
+        self.insert_group_project(ctx, &group, egui::vec2(40.0, 40.0), true);
+        self.status = format!("Duplicated {} node(s).", sel.len());
+    }
+
+    /// Insert a group/duplicate into the current graph at `offset`. When
+    /// `copy_images` is set, inserted Image Input nodes get the image of
+    /// the node they were copied from (matched by uid).
+    fn insert_group_project(&mut self, ctx: &egui::Context, group: &ProjectFile, offset: egui::Vec2, copy_images: bool) {
+        let new_ids = self.add_project_nodes(group, offset, false);
+        if copy_images {
+            for pnode in &group.nodes {
+                let Some(&new_id) = new_ids.get(&pnode.id) else { continue };
+                let source = self
+                    .state
+                    .graph
+                    .nodes
+                    .iter()
+                    .find(|(id, n)| *id != new_id && n.user_data.uid == pnode.uid)
+                    .map(|(_, n)| (n.user_data.image.clone(), n.user_data.image_path.clone(), n.user_data.gif_frames.clone()));
+                if let (Some((image, path, gif)), Some(node)) = (source, self.state.graph.nodes.get_mut(new_id)) {
+                    node.user_data.image = image;
+                    node.user_data.image_path = path;
+                    node.user_data.gif_frames = gif;
+                }
+            }
+        }
+        self.state.selected_nodes = new_ids.values().copied().collect();
+        self.history_dirty = true;
+        self.reevaluate(ctx);
+    }
+
+    /// Save the selected nodes (and the wires between them) as a reusable
+    /// `.dithergroup` file -- a "macro" you can drop into any graph.
+    pub fn save_selection_as_group(&mut self) {
+        let sel = self.selected_existing();
+        if sel.is_empty() {
+            self.status = "Select the nodes to save as a group first.".to_owned();
+            return;
+        }
+        let mut group = self.to_project(None, Some(&sel));
+        group.active_output = None;
+        // Normalize positions so the group drops in relative to wherever
+        // it's inserted.
+        let min_x = group.nodes.iter().map(|n| n.x).fold(f32::MAX, f32::min);
+        let min_y = group.nodes.iter().map(|n| n.y).fold(f32::MAX, f32::min);
+        for n in &mut group.nodes {
+            n.x -= min_x;
+            n.y -= min_y;
+        }
+        let Some(path) = rfd::FileDialog::new()
+            .set_file_name("my_group.dithergroup")
+            .add_filter(format!("{} Node Group", crate::brand::APP_NAME), &["dithergroup"])
+            .save_file()
+        else {
+            return;
+        };
+        match serde_json::to_string_pretty(&group).map_err(|e| e.to_string()).and_then(|j| std::fs::write(&path, j).map_err(|e| e.to_string())) {
+            Ok(()) => self.status = format!("Saved {}-node group to {}", group.nodes.len(), path.display()),
+            Err(e) => self.status = format!("Save group failed: {e}"),
+        }
+    }
+
+    /// Pick a `.dithergroup` file and add its nodes to the current graph
+    /// (nothing is replaced), placed near the top-left of the view.
+    pub fn insert_group_from_file(&mut self, ctx: &egui::Context) {
+        let Some(path) = rfd::FileDialog::new().add_filter(format!("{} Node Group", crate::brand::APP_NAME), &["dithergroup"]).pick_file() else {
+            return;
+        };
+        let group: ProjectFile = match std::fs::read_to_string(&path)
+            .map_err(|e| e.to_string())
+            .and_then(|t| serde_json::from_str(&t).map_err(|e| e.to_string()))
+        {
+            Ok(g) => g,
+            Err(e) => {
+                self.status = format!("Open group failed: {e}");
+                return;
+            }
+        };
+        if group.version != ProjectFile::CURRENT_VERSION {
+            self.status = format!("Unsupported group file version {}", group.version);
+            return;
+        }
+        self.commit_history();
+        let offset = egui::vec2(80.0, 80.0) - self.state.pan_zoom.pan;
+        self.insert_group_project(ctx, &group, offset, false);
+        self.status = format!("Inserted {}-node group from {}", group.nodes.len(), path.display());
+    }
+
+    /// Keyboard shortcuts for the node editor (ignored while typing).
+    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        if ctx.egui_wants_keyboard_input() {
+            return;
+        }
+        self.help_shortcuts(ctx);
+        let cmd = egui::Modifiers::COMMAND;
+        let (redo, undo, dup, del, add, solo, compare, play) = ctx.input_mut(|i| {
+            // Redo first: Cmd+Z alone would otherwise also match Cmd+Shift+Z.
+            let redo = i.consume_key(cmd | egui::Modifiers::SHIFT, egui::Key::Z) || i.consume_key(cmd, egui::Key::Y);
+            let undo = i.consume_key(cmd, egui::Key::Z);
+            let dup = i.consume_key(cmd, egui::Key::D);
+            let del = i.consume_key(egui::Modifiers::NONE, egui::Key::Delete)
+                || i.consume_key(egui::Modifiers::NONE, egui::Key::Backspace);
+            // Shift+Space (play) before plain Space (add menu).
+            let play = i.consume_key(egui::Modifiers::SHIFT, egui::Key::Space);
+            let add = i.consume_key(egui::Modifiers::SHIFT, egui::Key::A)
+                || (!play && i.consume_key(egui::Modifiers::NONE, egui::Key::Space));
+            // Shift+P before P (plain P would also match with Shift held).
+            let compare = i.consume_key(egui::Modifiers::SHIFT, egui::Key::P);
+            let solo = !compare && i.consume_key(egui::Modifiers::NONE, egui::Key::P);
+            (redo, undo, dup, del, add, solo, compare, play)
+        });
+        if play {
+            self.toggle_play();
+        }
+        if compare && self.set_compare_from_selection() {
+            self.reevaluate(ctx);
+        }
+        let (left, right) = ctx.input(|i| {
+            (
+                i.modifiers.is_none() && i.key_pressed(egui::Key::ArrowLeft),
+                i.modifiers.is_none() && i.key_pressed(egui::Key::ArrowRight),
+            )
+        });
+        if left || right {
+            let dir = if right { 1 } else { -1 };
+            if self.step_selected_algorithm(ctx, dir) {
+                ctx.input_mut(|i| {
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft);
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight);
+                });
+            }
+        }
+        const NUMS: [egui::Key; 9] = [
+            egui::Key::Num1,
+            egui::Key::Num2,
+            egui::Key::Num3,
+            egui::Key::Num4,
+            egui::Key::Num5,
+            egui::Key::Num6,
+            egui::Key::Num7,
+            egui::Key::Num8,
+            egui::Key::Num9,
+        ];
+        // Number keys: in Performance mode they are scene slots
+        // (Shift+N saves, N recalls); otherwise 1 / 3 toggle the library
+        // and preview panels.
+        if !self.performance {
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Num1)) {
+                self.show_library = !self.show_library;
+            }
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Num3)) {
+                self.show_preview_panel = !self.show_preview_panel;
+            }
+        }
+        for (i, k) in NUMS.iter().enumerate() {
+            if !self.performance {
+                break;
+            }
+            if ctx.input_mut(|inp| inp.consume_key(egui::Modifiers::SHIFT, *k)) {
+                self.scenes[i] = Some(self.snapshot_json());
+                self.status = format!("Saved scene {}", i + 1);
+            } else if ctx.input_mut(|inp| inp.consume_key(egui::Modifiers::NONE, *k)) {
+                if let Some(json) = self.scenes[i].clone() {
+                    self.commit_history();
+                    self.restore_snapshot(ctx, &json);
+                    self.status = format!("Scene {}", i + 1);
+                }
+            }
+        }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F)) {
+            self.frame_all();
+        }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::R)) {
+            let sel = self.selected_existing();
+            if sel.is_empty() {
+                self.status = "Select nodes to randomise (Shift+R).".to_owned();
+            } else {
+                for id in sel {
+                    self.randomise_node(id);
+                }
+                self.reevaluate(ctx);
+            }
+        }
+        let (grp, ungrp) = ctx.input_mut(|i| {
+            let u = i.consume_key(cmd | egui::Modifiers::SHIFT, egui::Key::G);
+            let g = !u && i.consume_key(cmd, egui::Key::G);
+            (g, u)
+        });
+        if grp {
+            self.group_selected(ctx);
+        }
+        if ungrp {
+            let g = self
+                .selected_existing()
+                .into_iter()
+                .find(|id| self.state.graph.nodes.get(*id).is_some_and(|n| n.user_data.template == EditorNodeTemplate::Group));
+            match g {
+                Some(g) => self.ungroup(ctx, g),
+                None => self.status = "Select a Group node to ungroup.".to_owned(),
+            }
+        }
+        if solo {
+            // P = solo-preview the selected node (first image-output node
+            // in the selection). Pressing P on an Image Output previews it.
+            let pick = self.selected_existing().into_iter().find(|id| {
+                self.state.graph.nodes.get(*id).is_some_and(|n| {
+                    n.user_data.template == EditorNodeTemplate::ImageOutput
+                        || n.user_data.template.ports().1.first() == Some(&"image")
+                })
+            });
+            if let Some(id) = pick {
+                self.active_output = Some(id);
+                self.reevaluate(ctx);
+                self.status = "Previewing selected node (P).".to_string();
+            } else {
+                self.status = "Select a node with an image output, then press P to preview it.".to_string();
+            }
+        }
+        if redo {
+            self.redo(ctx);
+        } else if undo {
+            self.undo(ctx);
+        }
+        if dup {
+            self.duplicate_selected(ctx);
+        }
+        if del {
+            self.delete_selected(ctx);
+        }
+        if add {
+            let rect = self.last_editor_rect;
+            if let Some(p) = ctx.input(|i| i.pointer.hover_pos()).filter(|p| rect.contains(*p)) {
+                let graph_pos = p - self.state.pan_zoom.pan - rect.min.to_vec2();
+                self.add_menu = Some((p, graph_pos));
+                self.add_menu_search.clear();
+            }
+        }
+    }
+
+    /// Build (or reuse) each Group node's sub-graph -- including groups
+    /// nested inside groups -- so evaluation can splice them into the
+    /// engine.
+    fn refresh_group_subs(&mut self) {
+        use std::hash::{Hash, Hasher};
+        let groups_in = |graph: &EGraph, prefix: &[ene::NodeId]| -> Vec<(GroupPath, std::sync::Arc<ProjectFile>)> {
+            graph
+                .nodes
+                .iter()
+                .filter(|(_, n)| n.user_data.template == EditorNodeTemplate::Group)
+                .filter_map(|(id, n)| {
+                    n.user_data.group_project.clone().map(|p| {
+                        let mut path = prefix.to_vec();
+                        path.push(id);
+                        (path, p)
+                    })
+                })
+                .collect()
+        };
+        let mut queue = groups_in(&self.state.graph, &[]);
+        let mut keep: HashSet<GroupPath> = HashSet::new();
+        let mut i = 0;
+        while i < queue.len() {
+            let (path, proj) = queue[i].clone();
+            i += 1;
+            if path.len() > 8 {
+                continue;
+            }
+            let sig = match self.group_sig_memo.get(&path) {
+                Some((p, sig)) if std::sync::Arc::ptr_eq(p, &proj) => *sig,
+                _ => {
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    serde_json::to_string(&*proj).unwrap_or_default().hash(&mut h);
+                    let sig = h.finish();
+                    self.group_sig_memo.insert(path.clone(), (proj.clone(), sig));
+                    sig
+                }
+            };
+            if self.group_subs.get(&path).map(|(s, _)| *s) != Some(sig) {
+                // Build the sub-graph with the normal project loader by
+                // swapping in a blank editor state for a moment.
+                let saved = std::mem::replace(&mut self.state, ene::GraphEditorState::new(1.0));
+                self.add_project_nodes(&proj, egui::Vec2::ZERO, true);
+                let mut sub = std::mem::replace(&mut self.state, saved);
+                for (_, n) in sub.graph.nodes.iter_mut() {
+                    if let Some((img, ipath)) = self.group_images.get(&n.user_data.uid) {
+                        n.user_data.image = Some(img.clone());
+                        n.user_data.image_path = ipath.clone();
+                    }
+                }
+                self.group_subs.insert(path.clone(), (sig, sub));
+            }
+            if let Some((_, sub)) = self.group_subs.get(&path) {
+                queue.extend(groups_in(&sub.graph, &path));
+            }
+            keep.insert(path);
+        }
+        self.group_subs.retain(|p, _| keep.contains(p));
+        self.group_sig_memo.retain(|p, _| keep.contains(p));
+    }
+
+    /// Engine id of the Group Output node inside the group at `path`.
+    fn group_output_engine_id(
+        &self,
+        path: &[ene::NodeId],
+        group_maps: &HashMap<GroupPath, HashMap<ene::NodeId, dgraph::NodeId>>,
+    ) -> Option<dgraph::NodeId> {
+        let (_, sub) = self.group_subs.get(path)?;
+        let sid = sub
+            .graph
+            .nodes
+            .iter()
+            .find(|(_, n)| n.user_data.template == EditorNodeTemplate::GroupOutput)
+            .map(|(sid, _)| sid)?;
+        group_maps.get(path)?.get(&sid).copied()
+    }
+
+    /// Collapse the selected nodes into one Group node. Wires coming in
+    /// become the group's inputs A/B (max two image sources); the one
+    /// image leaving becomes its output.
+    pub fn group_selected(&mut self, ctx: &egui::Context) {
+        use EditorNodeTemplate as T;
+        let sel = self.selected_existing();
+        if sel.is_empty() {
+            self.status = "Select the nodes to group first (drag a box around them).".to_owned();
+            return;
+        }
+        if sel.iter().any(|id| {
+            matches!(
+                self.state.graph.nodes[*id].user_data.template,
+                T::GroupInputA | T::GroupInputB | T::GroupOutput
+            )
+        }) {
+            self.status = "Leave Group Input/Output nodes out of the selection (they belong to the group you're in).".to_owned();
+            return;
+        }
+        let order: Vec<ene::NodeId> = self.state.graph.nodes.iter().map(|(id, _)| id).collect();
+        let full = self.to_project(None, None);
+        let in_sel: Vec<bool> = order.iter().map(|id| sel.contains(id)).collect();
+        let is_image_port = |p: &str| matches!(p, "image" | "out_a" | "out_b");
+        let mut ext_in: Vec<(usize, String)> = Vec::new();
+        let mut ext_out: Vec<(usize, String)> = Vec::new();
+        for c in &full.connections {
+            let k = (c.from_node, c.from_port.clone());
+            if !in_sel[c.from_node] && in_sel[c.to_node] && !ext_in.contains(&k) {
+                ext_in.push(k);
+            } else if in_sel[c.from_node] && !in_sel[c.to_node] && !ext_out.contains(&k) {
+                ext_out.push(k);
+            }
+        }
+        if ext_in.len() > 2 {
+            self.status = format!(
+                "A group takes at most 2 incoming wires (inputs A and B) -- this selection has {} sources coming in.",
+                ext_in.len()
+            );
+            return;
+        }
+        if ext_out.len() > 1 {
+            self.status = format!("A group has one output -- {} different outputs leave this selection.", ext_out.len());
+            return;
+        }
+        if ext_in.iter().chain(ext_out.iter()).any(|(_, p)| !is_image_port(p)) {
+            self.status = "Only image wires can cross a group's edge -- include the modulation/pattern/palette source nodes in the selection.".to_owned();
+            return;
+        }
+        let sel_idx: Vec<usize> = (0..order.len()).filter(|&i| in_sel[i]).collect();
+        // Nothing leaves the selection: use its single unconsumed image output.
+        if ext_out.is_empty() {
+            let consumed: HashSet<(usize, String)> = full
+                .connections
+                .iter()
+                .filter(|c| in_sel[c.from_node] && in_sel[c.to_node])
+                .map(|c| (c.from_node, c.from_port.clone()))
+                .collect();
+            let sinks: Vec<(usize, String)> = sel_idx
+                .iter()
+                .filter(|&&i| full.nodes[i].template.ports().1.first() == Some(&"image"))
+                .map(|&i| (i, "image".to_owned()))
+                .filter(|k| !consumed.contains(k))
+                .collect();
+            if sinks.len() == 1 {
+                ext_out.push(sinks[0].clone());
+            }
+        }
+        self.commit_history();
+
+        let min_x = sel_idx.iter().map(|&i| full.nodes[i].x).fold(f32::MAX, f32::min);
+        let max_x = sel_idx.iter().map(|&i| full.nodes[i].x).fold(f32::MIN, f32::max);
+        let min_y = sel_idx.iter().map(|&i| full.nodes[i].y).fold(f32::MAX, f32::min);
+        let cx = sel_idx.iter().map(|&i| full.nodes[i].x).sum::<f32>() / sel_idx.len() as f32;
+        let cy = sel_idx.iter().map(|&i| full.nodes[i].y).sum::<f32>() / sel_idx.len() as f32;
+        let base = full.nodes[sel_idx[0]].clone();
+        let mk = |template: EditorNodeTemplate, id: usize, x: f32, y: f32| -> ProjectNode {
+            let mut n = base.clone();
+            n.id = id;
+            n.template = template;
+            n.x = x;
+            n.y = y;
+            n.uid = 0;
+            n.bypassed = false;
+            n.show_modulation = false;
+            n.group_project = None;
+            n
+        };
+
+        // The inside.
+        let mut sub_idx: HashMap<usize, usize> = HashMap::new();
+        let mut sub_nodes: Vec<ProjectNode> = Vec::new();
+        for &i in &sel_idx {
+            let mut n = full.nodes[i].clone();
+            n.id = sub_nodes.len();
+            n.x = n.x - min_x + 260.0;
+            n.y -= min_y;
+            sub_idx.insert(i, n.id);
+            sub_nodes.push(n);
+        }
+        let mut sub_conns: Vec<ProjectConnection> = Vec::new();
+        for c in &full.connections {
+            if in_sel[c.from_node] && in_sel[c.to_node] {
+                sub_conns.push(ProjectConnection {
+                    from_node: sub_idx[&c.from_node],
+                    from_port: c.from_port.clone(),
+                    to_node: sub_idx[&c.to_node],
+                    to_port: c.to_port.clone(),
+                });
+            }
+        }
+        for (k, src) in ext_in.iter().enumerate() {
+            let id = sub_nodes.len();
+            sub_nodes.push(mk(if k == 0 { T::GroupInputA } else { T::GroupInputB }, id, 0.0, k as f32 * 140.0));
+            for c in &full.connections {
+                if c.from_node == src.0 && c.from_port == src.1 && in_sel[c.to_node] {
+                    sub_conns.push(ProjectConnection {
+                        from_node: id,
+                        from_port: "image".to_owned(),
+                        to_node: sub_idx[&c.to_node],
+                        to_port: c.to_port.clone(),
+                    });
+                }
+            }
+        }
+        if let Some((f, p)) = ext_out.first() {
+            let id = sub_nodes.len();
+            sub_nodes.push(mk(T::GroupOutput, id, max_x - min_x + 560.0, 0.0));
+            sub_conns.push(ProjectConnection {
+                from_node: sub_idx[f],
+                from_port: p.clone(),
+                to_node: id,
+                to_port: "image".to_owned(),
+            });
+        }
+        let sub = ProjectFile {
+            version: ProjectFile::CURRENT_VERSION,
+            source_image_path: None,
+            active_output: None,
+            nodes: sub_nodes,
+            connections: sub_conns,
+            linear_dither: false,
+            soundtrack_path: None,
+        };
+
+        // The outside.
+        let mut outer_idx: HashMap<usize, usize> = HashMap::new();
+        let mut nodes: Vec<ProjectNode> = Vec::new();
+        for i in 0..order.len() {
+            if !in_sel[i] {
+                let mut n = full.nodes[i].clone();
+                n.id = nodes.len();
+                outer_idx.insert(i, n.id);
+                nodes.push(n);
+            }
+        }
+        let gidx = nodes.len();
+        let mut g = mk(T::Group, gidx, cx, cy);
+        g.group_project = Some(Box::new(sub));
+        g.group_name = "Group".to_owned();
+        g.group_knobs = [0.5; 4];
+        nodes.push(g);
+        let mut conns: Vec<ProjectConnection> = Vec::new();
+        for c in &full.connections {
+            match (in_sel[c.from_node], in_sel[c.to_node]) {
+                (false, false) => conns.push(ProjectConnection {
+                    from_node: outer_idx[&c.from_node],
+                    from_port: c.from_port.clone(),
+                    to_node: outer_idx[&c.to_node],
+                    to_port: c.to_port.clone(),
+                }),
+                (true, false) => conns.push(ProjectConnection {
+                    from_node: gidx,
+                    from_port: "image".to_owned(),
+                    to_node: outer_idx[&c.to_node],
+                    to_port: c.to_port.clone(),
+                }),
+                _ => {}
+            }
+        }
+        for (k, (f, p)) in ext_in.iter().enumerate() {
+            conns.push(ProjectConnection {
+                from_node: outer_idx[f],
+                from_port: p.clone(),
+                to_node: gidx,
+                to_port: if k == 0 { "in_a" } else { "in_b" }.to_owned(),
+            });
+        }
+        let active_output = full.active_output.map(|a| if in_sel[a] { gidx } else { outer_idx[&a] });
+        for &id in &sel {
+            let d = &self.state.graph.nodes[id].user_data;
+            if let Some(img) = &d.image {
+                self.group_images.insert(d.uid, (img.clone(), d.image_path.clone()));
+            }
+        }
+        let project = ProjectFile {
+            version: ProjectFile::CURRENT_VERSION,
+            source_image_path: None,
+            active_output,
+            nodes,
+            connections: conns,
+            linear_dither: self.linear_dither,
+            soundtrack_path: self.soundtrack.as_ref().map(|(p, _)| p.clone()),
+        };
+        self.apply_project(ctx, &project, true, false);
+        self.history_dirty = true;
+        self.status = format!(
+            "Grouped {} node(s). Group Knob nodes inside follow the group's knobs; Ungroup (Cmd/Ctrl+Shift+G) to edit.",
+            sel.len()
+        );
+    }
+
+    /// Expand a Group node back into its nodes, rewiring its inputs and
+    /// output to what they connected to.
+    pub fn ungroup(&mut self, ctx: &egui::Context, gid: ene::NodeId) {
+        use EditorNodeTemplate as T;
+        let Some(proj) = self.state.graph.nodes.get(gid).and_then(|n| n.user_data.group_project.clone()) else {
+            self.status = "That node isn't a group with contents.".to_owned();
+            return;
+        };
+        let order: Vec<ene::NodeId> = self.state.graph.nodes.iter().map(|(id, _)| id).collect();
+        let Some(gi) = order.iter().position(|id| *id == gid) else { return };
+        self.commit_history();
+        let full = self.to_project(None, None);
+        let (gx, gy) = (full.nodes[gi].x, full.nodes[gi].y);
+        let mut nodes: Vec<ProjectNode> = Vec::new();
+        let mut outer_idx: HashMap<usize, usize> = HashMap::new();
+        for (i, n) in full.nodes.iter().enumerate() {
+            if i != gi {
+                let mut n = n.clone();
+                n.id = nodes.len();
+                outer_idx.insert(i, n.id);
+                nodes.push(n);
+            }
+        }
+        let src_of = |port: &str| {
+            full.connections
+                .iter()
+                .find(|c| c.to_node == gi && c.to_port == port)
+                .and_then(|c| outer_idx.get(&c.from_node).map(|&f| (f, c.from_port.clone())))
+        };
+        let in_a = src_of("in_a");
+        let in_b = src_of("in_b");
+        let mut sub_idx: HashMap<usize, usize> = HashMap::new();
+        let mut io: HashMap<usize, EditorNodeTemplate> = HashMap::new();
+        for n in &proj.nodes {
+            if matches!(n.template, T::GroupInputA | T::GroupInputB | T::GroupOutput) {
+                io.insert(n.id, n.template);
+                continue;
+            }
+            let mut m = n.clone();
+            m.id = nodes.len();
+            m.x += gx - 260.0;
+            m.y += gy;
+            sub_idx.insert(n.id, m.id);
+            nodes.push(m);
+        }
+        let mut conns: Vec<ProjectConnection> = Vec::new();
+        let mut out_src: Option<(usize, String)> = None;
+        for c in &proj.connections {
+            match (io.get(&c.from_node), io.get(&c.to_node)) {
+                (None, None) => {
+                    if let (Some(&f), Some(&t)) = (sub_idx.get(&c.from_node), sub_idx.get(&c.to_node)) {
+                        conns.push(ProjectConnection {
+                            from_node: f,
+                            from_port: c.from_port.clone(),
+                            to_node: t,
+                            to_port: c.to_port.clone(),
+                        });
+                    }
+                }
+                (Some(t), None) => {
+                    let src = if *t == T::GroupInputA { in_a.clone() } else { in_b.clone() };
+                    if let (Some((f, p)), Some(&to)) = (src, sub_idx.get(&c.to_node)) {
+                        conns.push(ProjectConnection { from_node: f, from_port: p, to_node: to, to_port: c.to_port.clone() });
+                    }
+                }
+                (None, Some(_)) => {
+                    out_src = sub_idx.get(&c.from_node).map(|&f| (f, c.from_port.clone()));
+                }
+                _ => {}
+            }
+        }
+        for c in &full.connections {
+            if c.to_node == gi {
+                continue;
+            }
+            let Some(&to) = outer_idx.get(&c.to_node) else { continue };
+            if c.from_node == gi {
+                if let Some((f, p)) = &out_src {
+                    conns.push(ProjectConnection { from_node: *f, from_port: p.clone(), to_node: to, to_port: c.to_port.clone() });
+                }
+                continue;
+            }
+            if let Some(&f) = outer_idx.get(&c.from_node) {
+                conns.push(ProjectConnection { from_node: f, from_port: c.from_port.clone(), to_node: to, to_port: c.to_port.clone() });
+            }
+        }
+        let active_output = full
+            .active_output
+            .and_then(|a| if a == gi { out_src.as_ref().map(|(f, _)| *f) } else { outer_idx.get(&a).copied() });
+        let project = ProjectFile {
+            version: ProjectFile::CURRENT_VERSION,
+            source_image_path: None,
+            active_output,
+            nodes,
+            connections: conns,
+            linear_dither: self.linear_dither,
+            soundtrack_path: self.soundtrack.as_ref().map(|(p, _)| p.clone()),
+        };
+        self.apply_project(ctx, &project, true, false);
+        for (_, n) in self.state.graph.nodes.iter_mut() {
+            if n.user_data.image.is_none() {
+                if let Some((img, path)) = self.group_images.get(&n.user_data.uid) {
+                    n.user_data.image = Some(img.clone());
+                    n.user_data.image_path = path.clone();
+                }
+            }
+        }
+        self.history_dirty = true;
+        self.reevaluate(ctx);
+        self.status = "Ungrouped. Select the nodes and press Cmd/Ctrl+G to group them again.".to_owned();
+    }
+
+    /// Open a Group node's inside on the canvas for editing. Its inputs
+    /// are frozen to what they were on entry (shown live via Group Input
+    /// nodes); Back to parent (Esc) writes the edits back into the group.
+    pub fn enter_group(&mut self, ctx: &egui::Context, gid: ene::NodeId) {
+        if self.group_stack.len() >= 8 {
+            self.status = "Groups are nested too deep.".to_owned();
+            return;
+        }
+        let Some(gnode) = self.state.graph.nodes.get(gid) else { return };
+        let Some(proj) = gnode.user_data.group_project.clone() else {
+            self.status = "This group is empty.".to_owned();
+            return;
+        };
+        let knobs = gnode.user_data.group_knobs;
+        let name = gnode.user_data.group_name.clone();
+        // Capture the images currently flowing into the group's inputs.
+        let mut inputs: [Option<(Buffer, u32)>; 2] = [None, None];
+        if let Some(cache) = self.engine_cache.as_ref() {
+            for (k, port) in ["in_a", "in_b"].iter().enumerate() {
+                if let Some(r) = resolve_input(&self.state.graph, gnode, port, &cache.id_map) {
+                    if let Some(dgraph::Value::Image(img)) = cache.engine.cached(r.node) {
+                        inputs[k] = Some((Buffer::clone(img), cache.downscale));
+                    }
+                }
+            }
+        }
+        let order: Vec<ene::NodeId> = self.state.graph.nodes.iter().map(|(id, _)| id).collect();
+        let Some(group_index) = order.iter().position(|id| *id == gid) else { return };
+        let outer_project = self.to_project(None, None);
+        let frame = GroupFrame {
+            outer_state: std::mem::replace(&mut self.state, ene::GraphEditorState::new(1.0)),
+            outer_project,
+            group_editor_id: gid,
+            group_index,
+            outer_active: self.active_output,
+            knobs,
+            name,
+            undo: std::mem::take(&mut self.undo_stack),
+            redo: std::mem::take(&mut self.redo_stack),
+            committed: self.committed.take(),
+            stash: std::mem::take(&mut self.runtime_stash),
+            stash_order: std::mem::take(&mut self.runtime_stash_order),
+            saved_inputs: std::mem::replace(&mut self.group_input_images, [None, None]),
+        };
+        self.group_stack.push(frame);
+        self.group_input_images = inputs;
+        self.add_project_nodes(&proj, egui::Vec2::ZERO, true);
+        for (_, n) in self.state.graph.nodes.iter_mut() {
+            if let Some((img, path)) = self.group_images.get(&n.user_data.uid) {
+                n.user_data.image = Some(img.clone());
+                n.user_data.image_path = path.clone();
+            }
+        }
+        self.active_output = self
+            .state
+            .graph
+            .nodes
+            .iter()
+            .find(|(_, n)| n.user_data.template == EditorNodeTemplate::GroupOutput)
+            .map(|(id, _)| id);
+        self.engine_cache = None;
+        self.group_subs.clear();
+        self.history_dirty = true;
+        self.reevaluate(ctx);
+        self.status = "Editing inside the group. Its inputs are frozen to the frame you entered on. Esc / Back to parent when done.".to_owned();
+    }
+
+    /// Leave the group being edited, saving its contents back.
+    pub fn exit_group(&mut self, ctx: &egui::Context) {
+        let Some(frame) = self.group_stack.pop() else { return };
+        let mut sub = self.to_project(None, None);
+        sub.active_output = None;
+        sub.soundtrack_path = None;
+        for (_, n) in self.state.graph.nodes.iter() {
+            if let Some(img) = &n.user_data.image {
+                self.group_images.insert(n.user_data.uid, (img.clone(), n.user_data.image_path.clone()));
+            }
+        }
+        self.state = frame.outer_state;
+        if let Some(node) = self.state.graph.nodes.get_mut(frame.group_editor_id) {
+            node.user_data.group_project = Some(std::sync::Arc::new(sub));
+        }
+        self.active_output = frame.outer_active;
+        self.undo_stack = frame.undo;
+        self.redo_stack = frame.redo;
+        self.committed = frame.committed;
+        self.runtime_stash = frame.stash;
+        self.runtime_stash_order = frame.stash_order;
+        self.group_input_images = frame.saved_inputs;
+        self.engine_cache = None;
+        self.group_subs.clear();
+        self.history_dirty = true;
+        self.reevaluate(ctx);
+        self.status = "Back in the main graph; group updated (Cmd/Ctrl+Z undoes the whole edit).".to_owned();
+    }
+
+    /// The whole project, even while editing inside a group.
+    pub fn to_project_root(&self, source_image_path: Option<PathBuf>) -> ProjectFile {
+        if self.group_stack.is_empty() {
+            return self.to_project(source_image_path, None);
+        }
+        let mut sub = self.to_project(None, None);
+        for f in self.group_stack.iter().rev() {
+            sub.active_output = None;
+            sub.soundtrack_path = None;
+            let mut p = f.outer_project.clone();
+            if let Some(n) = p.nodes.get_mut(f.group_index) {
+                n.group_project = Some(Box::new(sub));
+            }
+            sub = p;
+        }
+        sub.source_image_path = source_image_path;
+        sub.soundtrack_path = self.soundtrack.as_ref().map(|(sp, _)| sp.clone());
+        sub
+    }
+
+    /// The extracted frame file a Video Frame Picker points at right now.
+    fn picker_frame_path(&self, d: &EditorNodeData) -> Option<PathBuf> {
+        let session = if d.picker_source_b { self.video_session_b.as_ref() } else { self.video_session.as_ref() }?;
+        let n = session.frames.len();
+        if n == 0 {
+            return None;
+        }
+        let idx = if d.picker_relative {
+            self.timeline_frame() as i64 + d.picker_frame as i64
+        } else {
+            d.picker_frame as i64
+        };
+        session.frames.get(idx.clamp(0, n as i64 - 1) as usize).cloned()
+    }
+
+    /// Decode a frame file through a small cache (48 frames).
+    fn load_cached_frame(&self, path: &std::path::Path) -> Option<std::sync::Arc<Buffer>> {
+        let mut guard = self.frame_cache.lock().ok()?;
+        let (map, order) = &mut *guard;
+        if let Some(b) = map.get(path) {
+            return Some(b.clone());
+        }
+        let img = image::open(path).ok()?;
+        let buf = std::sync::Arc::new(Buffer::from_dynamic_image(&img));
+        map.insert(path.to_path_buf(), buf.clone());
+        order.push_back(path.to_path_buf());
+        while order.len() > 48 {
+            if let Some(old) = order.pop_front() {
+                map.remove(&old);
+            }
+        }
+        Some(buf)
+    }
+
+    /// The video frame range to play/render, from the first Video Frame
+    /// In node's trim (inclusive frame indices).
+    fn video_range(&self) -> Option<(usize, usize)> {
+        let s = self.video_session.as_ref()?;
+        let n = s.frames.len();
+        if n == 0 {
+            return None;
+        }
+        let fps = crate::video::fps_value(&s.fps).max(1.0);
+        let find = |g: &EGraph| {
+            g.nodes
+                .iter()
+                .find(|(_, n)| n.user_data.template == EditorNodeTemplate::VideoFrameIn)
+                .map(|(_, n)| (n.user_data.video_trim_start, n.user_data.video_trim_end))
+        };
+        let trim = find(&self.state.graph)
+            .or_else(|| self.group_stack.iter().find_map(|f| find(&f.outer_state.graph)))
+            .unwrap_or((0.0, 0.0));
+        let a = ((trim.0.max(0.0) as f64 * fps).round() as usize).min(n - 1);
+        let b = if trim.1 > 0.0 { ((trim.1 as f64 * fps).round() as usize).min(n - 1) } else { n - 1 };
+        Some((a, b.max(a)))
+    }
+
+    /// (Re)read the built-in templates and the user's template folder.
+    fn reload_templates(&mut self) {
+        let mut out: Vec<TemplateEntry> = Vec::new();
+        let mut bad: Vec<String> = Vec::new();
+        for (i, text) in BUILTIN_TEMPLATES.iter().enumerate() {
+            match parse_template(text, true) {
+                Ok(t) => out.push(t),
+                Err(e) => bad.push(format!("built-in #{i}: {e}")),
+            }
+        }
+        if let Ok(rd) = std::fs::read_dir(user_templates_dir()) {
+            let mut paths: Vec<PathBuf> = rd
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| p.extension().is_some_and(|x| x == "dithertemplate"))
+                .collect();
+            paths.sort();
+            for p in paths {
+                match std::fs::read_to_string(&p).map_err(|e| e.to_string()).and_then(|t| parse_template(&t, false)) {
+                    Ok(t) => out.push(t),
+                    Err(e) => bad.push(format!("{}: {e}", p.display())),
+                }
+            }
+        }
+        self.templates = out;
+        if !bad.is_empty() {
+            self.status = format!("Some templates couldn't be read: {}", bad.join("; "));
+        }
+    }
+
+    /// A node of `template` with all default settings, as JSON.
+    fn default_project_node_value(&mut self, template: EditorNodeTemplate) -> serde_json::Value {
+        let saved = std::mem::replace(&mut self.state, ene::GraphEditorState::new(1.0));
+        let id = self.add_node_from_template(template, egui::pos2(0.0, 0.0));
+        let pnode = self.project_node_of(0, id);
+        self.state = saved;
+        serde_json::to_value(&pnode).unwrap_or(serde_json::Value::Null)
+    }
+
+    /// Turn a template's (possibly partial) graph JSON into a full project:
+    /// every node starts from its defaults and the template's keys override.
+    fn template_to_project(&mut self, graph: &serde_json::Value) -> Result<ProjectFile, String> {
+        let nodes = graph
+            .get("nodes")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| "the template has no nodes".to_owned())?;
+        let mut full_nodes: Vec<serde_json::Value> = Vec::new();
+        for (i, n) in nodes.iter().enumerate() {
+            let t = n.get("template").cloned().ok_or_else(|| format!("node {i} has no template"))?;
+            let template: EditorNodeTemplate =
+                serde_json::from_value(t.clone()).map_err(|e| format!("node {i}: unknown node type {t} ({e})"))?;
+            let mut base = self.default_project_node_value(template);
+            if let (Some(obj), Some(over)) = (base.as_object_mut(), n.as_object()) {
+                obj.insert("id".to_owned(), serde_json::json!(i));
+                obj.insert("uid".to_owned(), serde_json::json!(0));
+                for (k, v) in over {
+                    obj.insert(k.clone(), v.clone());
+                }
+            }
+            full_nodes.push(base);
+        }
+        let proj = serde_json::json!({
+            "version": ProjectFile::CURRENT_VERSION,
+            "source_image_path": null,
+            "active_output": graph.get("active_output").cloned().unwrap_or(serde_json::Value::Null),
+            "nodes": full_nodes,
+            "connections": graph.get("connections").cloned().unwrap_or_else(|| serde_json::json!([])),
+            "linear_dither": graph.get("linear_dither").cloned().unwrap_or(serde_json::json!(false)),
+        });
+        serde_json::from_value(proj).map_err(|e| format!("template graph: {e}"))
+    }
+
+    /// Replace the graph with template `idx`, keeping the current source
+    /// image (or loaded video) and soundtrack.
+    fn apply_template(&mut self, ctx: &egui::Context, idx: usize) {
+        let Some(entry) = self.templates.get(idx).cloned() else { return };
+        while !self.group_stack.is_empty() {
+            self.exit_group(ctx);
+        }
+        let mut proj = match self.template_to_project(&entry.graph) {
+            Ok(p) => p,
+            Err(e) => {
+                self.status = format!("Template \"{}\" couldn't be loaded: {e}", entry.name);
+                return;
+            }
+        };
+        let src = self
+            .state
+            .graph
+            .nodes
+            .iter()
+            .find(|(_, n)| n.user_data.template == EditorNodeTemplate::ImageInput)
+            .map(|(_, n)| (n.user_data.image.clone(), n.user_data.image_path.clone()));
+        if self.video_session.is_some() {
+            if let Some(n) = proj.nodes.iter_mut().find(|n| n.template == EditorNodeTemplate::ImageInput) {
+                n.template = EditorNodeTemplate::VideoFrameIn;
+            }
+            if let Some(n) = proj.nodes.iter_mut().find(|n| n.template == EditorNodeTemplate::ImageOutput) {
+                n.template = EditorNodeTemplate::VideoFrameOut;
+            }
+        }
+        proj.soundtrack_path = self.soundtrack.as_ref().map(|(p, _)| p.clone());
+        self.commit_history();
+        self.stash_all_runtime();
+        self.apply_project(ctx, &proj, false, true);
+        if let Some((img, path)) = src {
+            if let Some((_, n)) = self
+                .state
+                .graph
+                .nodes
+                .iter_mut()
+                .find(|(_, n)| n.user_data.template == EditorNodeTemplate::ImageInput)
+            {
+                n.user_data.image = img;
+                n.user_data.image_path = path;
+            }
+        }
+        self.engine_cache = None;
+        self.history_dirty = true;
+        self.reevaluate(ctx);
+        self.status = format!("Template \"{}\" loaded -- tweak away (Cmd/Ctrl+Z to go back).", entry.name);
+    }
+
+    /// Save the current graph as a template in `user_templates_dir()`.
+    fn save_current_as_template(&mut self) {
+        let name = self.template_save_name.trim().to_owned();
+        if name.is_empty() {
+            return;
+        }
+        let mut proj = self.to_project_root(None);
+        proj.soundtrack_path = None;
+        let tags: Vec<String> = self
+            .template_save_tags
+            .split(',')
+            .map(|t| t.trim().to_owned())
+            .filter(|t| !t.is_empty())
+            .collect();
+        let value = serde_json::json!({
+            "name": name,
+            "description": self.template_save_desc.trim(),
+            "tags": tags,
+            "graph": proj,
+        });
+        let slug: String = name
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' })
+            .collect();
+        let dir = user_templates_dir();
+        let path = dir.join(format!("{slug}.dithertemplate"));
+        let result = std::fs::create_dir_all(&dir)
+            .map_err(|e| e.to_string())
+            .and_then(|_| serde_json::to_string_pretty(&value).map_err(|e| e.to_string()))
+            .and_then(|json| std::fs::write(&path, json).map_err(|e| e.to_string()));
+        match result {
+            Ok(()) => {
+                self.status = format!("Saved template to {}", path.display());
+                self.template_save_name.clear();
+                self.template_save_desc.clear();
+                self.template_save_tags.clear();
+                self.reload_templates();
+            }
+            Err(e) => self.status = format!("Couldn't save template: {e}"),
+        }
+    }
+
+    /// Copy a .dithertemplate file into the templates folder.
+    fn import_template_file(&mut self) {
+        let Some(src) = rfd::FileDialog::new().add_filter(format!("{} template", crate::brand::APP_NAME), &["dithertemplate"]).pick_file() else {
+            return;
+        };
+        let dir = user_templates_dir();
+        let dest = dir.join(src.file_name().unwrap_or_default());
+        match std::fs::create_dir_all(&dir).and_then(|_| std::fs::copy(&src, &dest)) {
+            Ok(_) => {
+                self.status = format!("Imported {}", dest.display());
+                self.reload_templates();
+            }
+            Err(e) => self.status = format!("Couldn't import: {e}"),
+        }
+    }
+
+    fn settings_window(&mut self, ctx: &egui::Context) {
+        if !self.settings_open {
+            return;
+        }
+        let mut open = true;
+        egui::Window::new("Settings").open(&mut open).default_width(460.0).show(ctx, |ui| {
+            ui.label(egui::RichText::new("View").strong());
+            ui.horizontal_wrapped(|ui| {
+                    ui.label("Zoom:");
+                    if ui.button("-").clicked() {
+                        self.state.pan_zoom.zoom = (self.state.pan_zoom.zoom / 1.15).clamp(0.6, 1.6);
+                    }
+                    if ui.button("+").clicked() {
+                        self.state.pan_zoom.zoom = (self.state.pan_zoom.zoom * 1.15).clamp(0.6, 1.6);
+                    }
+                    ui.label(format!("{:.0}%", self.state.pan_zoom.zoom * 100.0));
+                    ui.separator();
+                    ui.label("Pan:");
+                    let pan_step = 120.0 / self.state.pan_zoom.zoom.max(0.1);
+                    // Plain ASCII labels rather than the Unicode arrow
+                    // glyphs from last round (U+2190 etc) -- those didn't
+                    // render ("icons don't load"), almost certainly
+                    // because egui's default embedded font doesn't
+                    // include that glyph range. Plain text is guaranteed
+                    // to render in any font.
+                    if ui.button("Left").clicked() {
+                        self.state.pan_zoom.pan.x += pan_step;
+                    }
+                    if ui.button("Right").clicked() {
+                        self.state.pan_zoom.pan.x -= pan_step;
+                    }
+                    if ui.button("Up").clicked() {
+                        self.state.pan_zoom.pan.y += pan_step;
+                    }
+                    if ui.button("Down").clicked() {
+                        self.state.pan_zoom.pan.y -= pan_step;
+                    }
+                    if ui.button("Reset View").clicked() {
+                        self.state.pan_zoom.zoom = 1.0;
+                        self.state.pan_zoom.pan = egui::Vec2::ZERO;
+                    }
+            });
+            ui.label(
+                egui::RichText::new(
+                    "Pan: Ctrl/Option + drag on empty canvas (works on a trackpad); scroll to zoom. \
+                     Clean Up (toolbar) arranges nodes left to right.",
+                )
+                .small()
+                .weak(),
+            );
+            ui.separator();
+            ui.label(egui::RichText::new("Look").strong());
+            egui::ComboBox::from_label("Theme")
+                .selected_text(THEMES[(self.theme as usize).min(THEMES.len() - 1)])
+                .show_ui(ui, |ui| {
+                    for (i, name) in THEMES.iter().enumerate() {
+                        if ui.selectable_value(&mut self.theme, i as u8, *name).changed() {
+                            set_setting("theme", serde_json::json!(i));
+                        }
+                    }
+                });
+            egui::ComboBox::from_label("Accent")
+                .selected_text(ACCENTS[(self.accent as usize).min(ACCENTS.len() - 1)].0)
+                .show_ui(ui, |ui| {
+                    for (i, (name, rgb)) in ACCENTS.iter().enumerate() {
+                        let c = egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+                        if ui.selectable_value(&mut self.accent, i as u8, egui::RichText::new(*name).color(c)).changed() {
+                            set_setting("accent", serde_json::json!(i));
+                        }
+                    }
+                });
+            if ui
+                .checkbox(&mut self.performance, "Performance mode")
+                .on_hover_text("Full-screen preview window (drag it to a projector / second display). Shift+1..9 saves the graph to a scene slot, 1..9 recalls it.")
+                .changed()
+            {
+                self.preview_popout = self.performance;
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.checkbox(&mut self.show_library, "Node Library panel");
+                ui.checkbox(&mut self.show_preview_panel, "Preview panel");
+                ui.checkbox(&mut self.preview_popout, "Preview in its own window");
+                ui.checkbox(&mut self.show_minimap, "Mini-map");
+                if ui.checkbox(&mut self.node_thumbs_on, "Thumbnails on nodes").changed() {
+                    set_setting("node_thumbs", serde_json::json!(self.node_thumbs_on));
+                }
+            });
+            if ui.button("Fit all nodes in view (F)").clicked() {
+                self.frame_all();
+            }
+            ui.separator();
+            ui.label(egui::RichText::new("Performance").strong());
+            let before = self.gpu_enabled;
+            ui.checkbox(&mut self.gpu_enabled, "Use the GPU").on_hover_text(
+                "Runs Line Contour, Blur, Bloom and Ordered Dither on the graphics card. Off = everything on the CPU. \
+                 Remembered between launches; if the GPU causes trouble, turn it off here.",
+            );
+            if before != self.gpu_enabled {
+                if self.gpu_enabled && self.gpu.is_none() {
+                    self.gpu = crate::gpu::GpuContext::new();
+                    if self.gpu.is_none() {
+                        self.status = "No usable GPU found -- staying on the CPU.".to_owned();
+                    }
+                }
+                save_app_settings(self.gpu_enabled);
+                self.engine_cache = None;
+                self.reevaluate(ctx);
+            }
+            match (&self.gpu, self.gpu_enabled) {
+                (Some(g), true) => ui.label(egui::RichText::new(format!("GPU: {}", g.adapter_name)).small().weak()),
+                (_, false) => ui.label(egui::RichText::new("Running on the CPU.").small().weak()),
+                (None, true) => ui.label(egui::RichText::new("No GPU available -- running on the CPU.").small().weak()),
+            };
+            ui.checkbox(&mut self.preview_on_release, "Update preview when I let go of a slider")
+                .on_hover_text("Instead of updating live while you drag -- smoother on slow machines / heavy graphs.");
+            ui.checkbox(&mut self.auto_preview, "Auto preview resolution")
+                .on_hover_text("Lower the preview resolution automatically when the graph is slow. Renders are always full resolution.");
+            ui.separator();
+            ui.label(egui::RichText::new("Node groups").strong());
+            ui.horizontal(|ui| {
+                    if ui
+                        .button("Save Group...")
+                        .on_hover_text("Save the selected nodes + their wires as a reusable .dithergroup")
+                        .clicked()
+                    {
+                        self.save_selection_as_group();
+                    }
+                    if ui
+                        .button("Insert Group...")
+                        .on_hover_text("Add a saved .dithergroup's nodes to this graph")
+                        .clicked()
+                    {
+                        self.insert_group_from_file(ctx);
+                    }
+            });
+            ui.separator();
+            if ui.button("Show the getting-started guide").clicked() {
+                self.welcome_open = true;
+            }
+        });
+        self.settings_open = open;
+    }
+
+    /// Render template `idx` on a small copy of the current picture.
+    fn make_template_thumb(&mut self, ctx: &egui::Context, idx: usize, src: &Buffer) -> Option<egui::TextureHandle> {
+        let entry = self.templates.get(idx)?.clone();
+        let mut proj = self.template_to_project(&entry.graph).ok()?;
+        if let Some(n) = proj.nodes.iter_mut().find(|n| n.template == EditorNodeTemplate::VideoFrameIn) {
+            n.template = EditorNodeTemplate::ImageInput;
+        }
+        let mut sc = NodeEditorScreen::new_with_gpu(false);
+        sc.headless = true;
+        sc.auto_preview = false;
+        sc.welcome_open = false;
+        sc.apply_project(ctx, &proj, false, false);
+        if let Some((_, n)) = sc
+            .state
+            .graph
+            .nodes
+            .iter_mut()
+            .find(|(_, n)| n.user_data.template == EditorNodeTemplate::ImageInput)
+        {
+            n.user_data.image = Some(src.clone());
+        }
+        sc.video_current_frame = Some(src.clone());
+        sc.engine_cache = None;
+        let factor = (src.width.max(src.height) / 160).max(1);
+        sc.reevaluate_scaled(ctx, factor);
+        let out = sc.last_result.take()?;
+        let image = egui::ColorImage::from_rgba_unmultiplied([out.width as usize, out.height as usize], &out.pixels);
+        Some(ctx.load_texture(format!("template_thumb_{idx}"), image, egui::TextureOptions::LINEAR))
+    }
+
+    fn templates_window(&mut self, ctx: &egui::Context) {
+        if !self.templates_open {
+            return;
+        }
+        // Thumbnails: one per frame, on the current picture; redone when
+        // the picture changes.
+        let src = self.primary_source_image().or_else(|| self.video_current_frame.clone());
+        if let Some(src) = src {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            hash_buffer_sig(Some(&src), &mut h);
+            self.templates.len().hash(&mut h);
+            let sig = h.finish();
+            if sig != self.template_thumb_sig {
+                self.template_thumb_sig = sig;
+                self.template_thumbs.clear();
+            }
+            if let Some(i) = (0..self.templates.len()).find(|i| !self.template_thumbs.contains_key(i)) {
+                if let Some(tex) = self.make_template_thumb(ctx, i, &src) {
+                    self.template_thumbs.insert(i, tex);
+                } else {
+                    // Keep a blank so a broken template isn't retried forever.
+                    let blank = egui::ColorImage::new([1, 1], vec![egui::Color32::from_gray(30)]);
+                    self.template_thumbs.insert(i, ctx.load_texture(format!("template_thumb_{i}"), blank, egui::TextureOptions::LINEAR));
+                }
+                ctx.request_repaint();
+            }
+        }
+        let mut open = true;
+        let mut use_idx: Option<usize> = None;
+        let mut want_save = false;
+        let mut want_import = false;
+        let mut want_reload = false;
+        egui::Window::new("Templates")
+            .open(&mut open)
+            .default_width(440.0)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Search:");
+                    ui.add(egui::TextEdit::singleline(&mut self.template_search).hint_text("name, look or tag").desired_width(220.0));
+                    if ui.small_button("Reload").clicked() {
+                        want_reload = true;
+                    }
+                });
+                let q = self.template_search.trim().to_lowercase();
+                egui::ScrollArea::vertical().max_height(380.0).show(ui, |ui| {
+                    for (i, t) in self.templates.iter().enumerate() {
+                        if !q.is_empty()
+                            && !t.name.to_lowercase().contains(&q)
+                            && !t.description.to_lowercase().contains(&q)
+                            && !t.tags.iter().any(|g| g.to_lowercase().contains(&q))
+                        {
+                            continue;
+                        }
+                        ui.group(|ui| {
+                            ui.set_width(ui.available_width());
+                            if let Some(tex) = self.template_thumbs.get(&i) {
+                                let sz = tex.size_vec2();
+                                if sz.x > 1.0 {
+                                    let w = 200.0f32.min(ui.available_width());
+                                    ui.image((tex.id(), egui::vec2(w, w * sz.y / sz.x.max(1.0))));
+                                }
+                            }
+                            ui.horizontal(|ui| {
+                                if ui.button("Use").on_hover_text("Replace the graph with this template, keeping your image/video.").clicked() {
+                                    use_idx = Some(i);
+                                }
+                                ui.label(egui::RichText::new(&t.name).strong());
+                                if !t.builtin {
+                                    ui.label(egui::RichText::new("(yours)").small().weak());
+                                }
+                            });
+                            if !t.description.is_empty() {
+                                ui.label(egui::RichText::new(&t.description).small());
+                            }
+                            if !t.tags.is_empty() {
+                                ui.label(egui::RichText::new(t.tags.join(", ")).small().weak());
+                            }
+                        });
+                    }
+                });
+                ui.separator();
+                ui.label(egui::RichText::new("Save the current graph as a template").strong());
+                ui.add(egui::TextEdit::singleline(&mut self.template_save_name).hint_text("Name"));
+                ui.add(egui::TextEdit::singleline(&mut self.template_save_desc).hint_text("Description"));
+                ui.add(egui::TextEdit::singleline(&mut self.template_save_tags).hint_text("Tags, comma separated"));
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(!self.template_save_name.trim().is_empty(), egui::Button::new("Save template"))
+                        .clicked()
+                    {
+                        want_save = true;
+                    }
+                    if ui.button("Import file...").clicked() {
+                        want_import = true;
+                    }
+                });
+                ui.label(egui::RichText::new(format!("Your templates live in {}", user_templates_dir().display())).small().weak());
+            });
+        self.templates_open = open;
+        if want_reload {
+            self.reload_templates();
+        }
+        if want_save {
+            self.save_current_as_template();
+        }
+        if want_import {
+            self.import_template_file();
+        }
+        if let Some(i) = use_idx {
+            self.apply_template(ctx, i);
+        }
+    }
+
+    /// Size of the primary source image (first Image Input / video frame).
+    fn primary_source_size(&self) -> Option<(u32, u32)> {
+        if let Some(b) = self.video_current_frame.as_ref() {
+            return Some((b.width, b.height));
+        }
+        self.state
+            .graph
+            .nodes
+            .iter()
+            .find(|(_, n)| n.user_data.template == EditorNodeTemplate::ImageInput)
+            .and_then(|(_, n)| n.user_data.image.as_ref().map(|b| (b.width, b.height)))
+    }
+
+    /// Keep live captures and the MIDI/OSC listener in step with the graph,
+    /// and re-evaluate when new frames / control values arrive.
+    fn update_live_and_controls(&mut self, ctx: &egui::Context) {
+        let wanted: Vec<(String, String, u32, u32, u32)> = self
+            .state
+            .graph
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.user_data.template == EditorNodeTemplate::LiveInput)
+            .map(|(_, n)| {
+                let d = &n.user_data;
+                (live_key(d), d.live_device.clone(), d.live_w, d.live_h, d.live_fps)
+            })
+            .collect();
+        self.live.retain(|k, _| wanted.iter().any(|w| w.0 == *k));
+        for (key, dev, w, h, fps) in &wanted {
+            if !self.live.contains_key(key) {
+                if self.live_devices.is_empty() {
+                    self.live_devices = crate::video::list_capture_devices();
+                }
+                match crate::video::LiveCapture::start(dev, *w, *h, *fps) {
+                    Ok(c) => {
+                        self.live.insert(key.clone(), c);
+                    }
+                    Err(e) => self.status = format!("Live input: {e}"),
+                }
+            }
+        }
+        let mut need_eval = false;
+        if !self.live.is_empty() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(15));
+            let gen: u64 = self.live.values().map(|c| c.generation()).sum();
+            if gen != self.live_seen_gen {
+                self.live_seen_gen = gen;
+                need_eval = true;
+            }
+        }
+        let has_ctrl = self
+            .state
+            .graph
+            .nodes
+            .iter()
+            .any(|(_, n)| n.user_data.template == EditorNodeTemplate::Controller);
+        if has_ctrl || self.learning.is_some() {
+            self.control.ensure_started();
+            ctx.request_repaint_after(std::time::Duration::from_millis(30));
+            let gen = self.control.generation();
+            if gen != self.control_seen_gen {
+                self.control_seen_gen = gen;
+                need_eval = true;
+                if let (Some(id), true) = (self.learning, gen != self.learn_from_gen) {
+                    if let Some(key) = self.control.last_key() {
+                        if let Some(node) = self.state.graph.nodes.get_mut(id) {
+                            node.user_data.ctrl_key = key.clone();
+                        }
+                        self.status = format!("Controller learned: {key}");
+                        self.history_dirty = true;
+                    }
+                    self.learning = None;
+                }
+            }
+        }
+        if need_eval && self.render_job.is_none() && !self.playing {
+            self.reevaluate(ctx);
+        }
+    }
+
+    /// Paint brush dabs onto the selected Paint Mask node from a drag on
+    /// the preview image (`rect` is where the preview was drawn).
+    fn paint_on_preview(&mut self, resp: &egui::Response, rect: egui::Rect) -> bool {
+        let target = self.selected_existing().into_iter().find(|id| {
+            self.state
+                .graph
+                .nodes
+                .get(*id)
+                .is_some_and(|n| n.user_data.template == EditorNodeTemplate::PaintMask && n.user_data.paint_active)
+        });
+        let Some(target) = target else { return false };
+        if !(resp.dragged() || resp.drag_started() || resp.clicked()) {
+            self.paint_last = None;
+            return false;
+        }
+        let Some(pos) = resp.interact_pointer_pos() else { return false };
+        let Some(node) = self.state.graph.nodes.get_mut(target) else { return false };
+        let d = &mut node.user_data;
+        let spacing = d.paint_brush * rect.width() * 0.3;
+        if let Some(last) = self.paint_last {
+            if last.distance(pos) < spacing.max(1.0) {
+                return false;
+            }
+        }
+        self.paint_last = Some(pos);
+        let u = ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
+        let v = ((pos.y - rect.top()) / rect.height().max(1.0)).clamp(0.0, 1.0);
+        d.paint_strokes.push([u, v, d.paint_brush, if d.paint_erase { 1.0 } else { 0.0 }]);
+        self.history_dirty = true;
+        true
+    }
+
+    fn welcome_window(&mut self, ctx: &egui::Context) {
+        if !self.welcome_open {
+            return;
+        }
+        let mut open = true;
+        let mut action: Option<u8> = None;
+        let mut open_recent: Option<PathBuf> = None;
+        let mut start = self.start_screen;
+        egui::Window::new("Welcome")
+            .open(&mut open)
+            .collapsible(false)
+            .default_width(420.0)
+            .show(ctx, |ui| {
+                crate::brand::wordmark(ui, 34.0);
+                ui.label(egui::RichText::new(crate::brand::TAGLINE).weak());
+                ui.separator();
+                if !self.recent.is_empty() {
+                    ui.heading("Recent projects");
+                    for p in self.recent.clone() {
+                        let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                        if ui.button(name).on_hover_text(p.display().to_string()).clicked() {
+                            open_recent = Some(p);
+                        }
+                    }
+                    ui.separator();
+                }
+                ui.heading("Getting started");
+                for (n, step) in [
+                    "Load a picture (File > Open) or a video (Video panel > Load Video...).",
+                    "Pick a look: Templates... in the toolbar (or Starters...), then tweak its nodes.",
+                    "Right-click the canvas (or Space) to add nodes; drag between dots to wire them.",
+                    "Select a node and press P to preview it; Shift+P compares it with a wipe.",
+                    "Animate: LFO / Beat Pulse / Controller nodes, or 'Animate settings' + Key here on any node. Shift+Space plays.",
+                    "Export: Export Image / SVG, or Render Video (MP4, ProRes .mov with alpha, GIF, PNG sequence).",
+                ]
+                .iter()
+                .enumerate()
+                {
+                    ui.label(format!("{}. {step}", n + 1));
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Browse templates").clicked() {
+                        action = Some(1);
+                    }
+                    if ui.button("Got it").clicked() {
+                        action = Some(2);
+                    }
+                });
+                ui.checkbox(&mut start, "Show this at startup");
+            });
+        if start != self.start_screen {
+            self.start_screen = start;
+            set_setting("start_screen", serde_json::json!(start));
+        }
+        if let Some(p) = open_recent {
+            match self.load_project(ctx, &p) {
+                Ok(_) => self.welcome_open = false,
+                Err(e) => self.status = format!("Couldn't open {}: {e}", p.display()),
+            }
+            return;
+        }
+        if action == Some(1) {
+            if self.templates.is_empty() {
+                self.reload_templates();
+            }
+            self.templates_open = true;
+        }
+        if !open || action.is_some() {
+            self.welcome_open = false;
+            let dir = user_templates_dir();
+            let _ = std::fs::create_dir_all(&dir);
+            let _ = std::fs::write(dir.join(".welcome_seen"), "1");
+        }
+    }
+
+    /// If nothing valid is being previewed (no active output, it was
+    /// deleted, or its input isn't wired) but an Image Output / Video Frame
+    /// Out node *is* wired, preview that one automatically.
+    fn ensure_active_output(&mut self, ctx: &egui::Context) {
+        let is_out = |t: EditorNodeTemplate| matches!(t, EditorNodeTemplate::ImageOutput | EditorNodeTemplate::VideoFrameOut);
+        let wired = |id: ene::NodeId| {
+            self.state.graph.nodes.get(id).is_some_and(|n| {
+                n.get_input("image").ok().is_some_and(|i| self.state.graph.connections.get(i).is_some())
+            })
+        };
+        let current_ok = self.active_output.is_some_and(|id| {
+            self.state.graph.nodes.get(id).is_some()
+                && (!is_out(self.state.graph.nodes[id].user_data.template) || wired(id))
+        });
+        if current_ok {
+            return;
+        }
+        let candidate = self
+            .state
+            .graph
+            .nodes
+            .iter()
+            .filter(|(id, n)| is_out(n.user_data.template) && wired(*id))
+            .map(|(id, n)| (id, n.user_data.template))
+            .min_by_key(|(_, t)| if *t == EditorNodeTemplate::VideoFrameOut { 0 } else { 1 })
+            .map(|(id, _)| id);
+        if let Some(id) = candidate {
+            if Some(id) != self.active_output {
+                self.active_output = Some(id);
+                self.reevaluate(ctx);
+            }
+        }
+    }
+
+    fn edit_node(&mut self, id: ene::NodeId, f: impl FnOnce(&mut EditorNodeData)) {
+        if let Some(n) = self.state.graph.nodes.get_mut(id) {
+            f(&mut n.user_data);
+        }
+    }
+
+    /// Replace the graph with one of the `STARTERS` example graphs,
+    /// reusing the current source image (or the loaded video).
+    pub fn load_starter(&mut self, ctx: &egui::Context, which: usize) {
+        use EditorNodeTemplate as T;
+        if !self.group_stack.is_empty() {
+            self.exit_group(ctx);
+        }
+        let src = self
+            .state
+            .graph
+            .nodes
+            .iter()
+            .find(|(_, n)| n.user_data.template == T::ImageInput)
+            .map(|(_, n)| (n.user_data.image.clone(), n.user_data.image_path.clone()));
+        self.commit_history();
+        self.stash_all_runtime();
+        self.state = ene::GraphEditorState::new(1.0);
+        self.engine_cache = None;
+        self.active_output = None;
+        self.result_texture = None;
+        self.last_result = None;
+        let video = self.video_session.is_some();
+        let at = |c: f32, r: f32| egui::pos2(40.0 + c * 250.0, 140.0 + r * 230.0);
+        let input = if video {
+            self.add_node_from_template(T::VideoFrameIn, at(0.0, 0.0))
+        } else {
+            let id = self.add_node_from_template(T::ImageInput, at(0.0, 0.0));
+            if let Some((img, path)) = src {
+                self.edit_node(id, |d| {
+                    d.image = img;
+                    d.image_path = path;
+                });
+            }
+            id
+        };
+        let out_t = if video { T::VideoFrameOut } else { T::ImageOutput };
+        let (out, hint) = match which {
+            0 => {
+                let m = self.add_node_from_template(T::DatamoshTransition, at(1.0, 0.0));
+                self.edit_node(m, |d| d.mosh_start = 30);
+                self.connect(input, "image", m, "image");
+                let key = if self.video_session_b.is_some() {
+                    self.add_node_from_template(T::VideoFrameInB, at(0.0, 1.0))
+                } else {
+                    self.add_node_from_template(T::ImageInput, at(0.0, 1.0))
+                };
+                self.connect(key, "image", m, "keyframe");
+                let out = self.add_node_from_template(out_t, at(2.0, 0.0));
+                self.connect(m, "image", out, "image");
+                (out, "At frame 30 the picture switches to the keyframe input (Video B, or load an image into the lower Image Input) and then melts with the clip's motion. Press Play.")
+            }
+            1 => {
+                let vhs = self.add_node_from_template(T::Vhs, at(1.0, 0.0));
+                let inv = self.add_node_from_template(T::Invert, at(2.0, 1.0));
+                let beat = self.add_node_from_template(T::BeatPulse, at(1.0, 1.0));
+                self.edit_node(beat, |d| {
+                    d.beat_use_bpm = true;
+                    d.beat_decay = 0.15;
+                });
+                let mix = self.add_node_from_template(T::ModMix, at(3.0, 0.0));
+                self.edit_node(mix, |d| d.modmix_amount = 0.8);
+                self.connect(input, "image", vhs, "image");
+                self.connect(vhs, "image", mix, "a");
+                self.connect(vhs, "image", inv, "image");
+                self.connect(inv, "image", mix, "b");
+                self.connect(beat, "modulation", mix, "modulation");
+                let out = self.add_node_from_template(out_t, at(4.0, 0.0));
+                self.connect(mix, "image", out, "image");
+                (out, "VHS look with an inverted flash on every beat (120 BPM metronome -- load audio in the Beat Pulse for real beats). Press Play.")
+            }
+            2 => {
+                let td = self.add_node_from_template(T::TimeDisplace, at(1.0, 0.0));
+                let stats = self.add_node_from_template(T::ImageStats, at(1.0, 1.0));
+                self.edit_node(stats, |d| {
+                    d.stats_kind = dither_core::dither::signals::StatKind::Motion;
+                    d.stats_gain = 8.0;
+                });
+                let mix = self.add_node_from_template(T::ModMix, at(2.0, 0.0));
+                self.connect(input, "image", td, "image");
+                self.connect(input, "image", mix, "a");
+                self.connect(td, "image", mix, "b");
+                self.connect(input, "image", stats, "image");
+                self.connect(stats, "modulation", mix, "modulation");
+                let out = self.add_node_from_template(out_t, at(3.0, 0.0));
+                self.connect(mix, "image", out, "image");
+                (out, "Slit-scan that appears as the footage moves (Image Stats motion drives the mix). Press Play on a video.")
+            }
+            3 => {
+                let lfo = self.add_node_from_template(T::Lfo, at(0.0, 1.0));
+                self.edit_node(lfo, |d| d.lfo_rate = 0.5);
+                let tw = self.add_node_from_template(T::Twirl, at(1.0, 0.0));
+                self.edit_node(tw, |d| d.twirl_strength = 240.0);
+                let ed = self.add_node_from_template(T::ErrorDiffusion, at(2.0, 0.0));
+                self.connect(input, "image", tw, "image");
+                self.connect(lfo, "modulation", tw, "modulation");
+                self.connect(tw, "image", ed, "image");
+                let out = self.add_node_from_template(out_t, at(3.0, 0.0));
+                self.connect(ed, "image", out, "image");
+                (out, "An LFO swings the twirl in and out before dithering. Press Play (works on a still too).")
+            }
+            _ => {
+                let sm = self.add_node_from_template(T::MotionSmear, at(1.0, 0.0));
+                self.edit_node(sm, |d| {
+                    d.mosh_amplify = 1.3;
+                    d.mosh_heal = 0.03;
+                });
+                self.connect(input, "image", sm, "image");
+                let out = self.add_node_from_template(out_t, at(2.0, 0.0));
+                self.connect(sm, "image", out, "image");
+                (out, "Liquid datamosh smear that slowly heals. Press Play on a video.")
+            }
+        };
+        self.active_output = Some(out);
+        self.history_dirty = true;
+        self.reevaluate(ctx);
+        self.status = hint.to_owned();
+    }
+
+    /// Start rendering the video (`animation` = false) or the still's
+    /// animation on a background thread, from a snapshot of the graph.
+    pub fn start_background_render(&mut self, animation: bool, output: PathBuf) -> Result<(), String> {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+        if self.bg_render.is_some() || self.render_job.is_some() {
+            return Err("A render is already running.".to_owned());
+        }
+        if !animation && self.video_session.is_none() {
+            return Err("No video loaded.".to_owned());
+        }
+        let project = self.to_project_root(None);
+        // Pixels aren't in the project: carry every node's image by uid.
+        let mut images = self.group_images.clone();
+        let mut grab = |g: &EGraph| {
+            for (_, n) in g.nodes.iter() {
+                if let Some(img) = &n.user_data.image {
+                    images.insert(n.user_data.uid, (img.clone(), n.user_data.image_path.clone()));
+                }
+            }
+        };
+        grab(&self.state.graph);
+        for f in &self.group_stack {
+            grab(&f.outer_state.graph);
+        }
+        let copy = |s: &crate::video::VideoSession| crate::video::VideoSession {
+            work: s.work.clone(),
+            frames: s.frames.clone(),
+            fps: s.fps.clone(),
+        };
+        let session = self.video_session.as_ref().map(copy);
+        let session_b = self.video_session_b.as_ref().map(copy);
+        let (vin, vin_b) = (self.video_input_path.clone(), self.video_input_path_b.clone());
+        let (export_fps, anim_frames, anim_fps) = (self.export_fps, self.anim_frames, self.anim_fps);
+        let (gpu_on, downscale) = (self.gpu_enabled, self.render_downscale);
+        let (frame_a, frame_b) = (self.video_current_frame.clone(), self.video_current_frame_b.clone());
+        let progress = Arc::new(AtomicUsize::new(0));
+        let total = Arc::new(AtomicUsize::new(0));
+        let finishing = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (p2, t2, f2, c2) = (progress.clone(), total.clone(), finishing.clone(), cancel.clone());
+        let handle = std::thread::spawn(move || -> String {
+            let ctx = egui::Context::default();
+            let mut sc = NodeEditorScreen::new();
+            sc.headless = true;
+            sc.welcome_open = false;
+            sc.auto_preview = false;
+            sc.gpu_enabled = gpu_on;
+            if gpu_on && sc.gpu.is_none() {
+                sc.gpu = crate::gpu::GpuContext::new();
+            }
+            sc.render_downscale = downscale;
+            sc.group_images = images.clone();
+            sc.video_session = session;
+            sc.video_session_b = session_b;
+            sc.video_input_path = vin;
+            sc.video_input_path_b = vin_b;
+            sc.video_current_frame = frame_a;
+            sc.video_current_frame_b = frame_b;
+            sc.export_fps = export_fps;
+            sc.anim_frames = anim_frames;
+            sc.anim_fps = anim_fps;
+            sc.apply_project(&ctx, &project, false, false);
+            for (_, n) in sc.state.graph.nodes.iter_mut() {
+                if let Some((img, p)) = images.get(&n.user_data.uid) {
+                    n.user_data.image = Some(img.clone());
+                    n.user_data.image_path = p.clone();
+                }
+            }
+            sc.engine_cache = None;
+            let started = if animation { sc.start_animation_render(output) } else { sc.start_video_render(output) };
+            if let Err(e) = started {
+                return format!("Render failed: {e}");
+            }
+            loop {
+                if c2.load(Ordering::Relaxed) {
+                    if let Some(j) = sc.render_job.as_mut() {
+                        j.cancel = true;
+                    }
+                }
+                sc.pump_render_job(&ctx);
+                match sc.render_job.as_ref() {
+                    Some(j) => {
+                        p2.store(j.next, Ordering::Relaxed);
+                        t2.store(j.total, Ordering::Relaxed);
+                        if j.encoder.is_some() {
+                            f2.store(true, Ordering::Relaxed);
+                            std::thread::sleep(std::time::Duration::from_millis(20));
+                        }
+                    }
+                    None => break,
+                }
+            }
+            // The shared frame folders belong to the main window's session.
+            sc.video_session = None;
+            sc.video_session_b = None;
+            sc.status.clone()
+        });
+        self.bg_render = Some(BgRender {
+            progress,
+            total,
+            finishing,
+            cancel,
+            started: std::time::Instant::now(),
+            handle: Some(handle),
+        });
+        self.status = "Rendering in the background -- you can keep working or switch apps.".to_owned();
+        Ok(())
+    }
+
+    /// Check on the background render (called every UI frame).
+    fn poll_background_render(&mut self, ctx: &egui::Context) {
+        let Some(bg) = self.bg_render.as_mut() else { return };
+        ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        if !bg.handle.as_ref().is_some_and(|h| h.is_finished()) {
+            return;
+        }
+        let msg = bg
+            .handle
+            .take()
+            .map(|h| h.join().unwrap_or_else(|_| "The render thread crashed.".to_owned()))
+            .unwrap_or_default();
+        let secs = bg.started.elapsed().as_secs_f32();
+        let frames = bg.progress.load(std::sync::atomic::Ordering::Relaxed);
+        self.bg_render = None;
+        self.status = if frames > 0 && secs > 0.0 {
+            format!("{msg} ({frames} frames in {secs:.0}s, {:.1} fps)", frames as f32 / secs)
+        } else {
+            msg
+        };
+    }
+
+    /// xorshift random in 0..1.
+    fn rand01(&mut self) -> f32 {
+        let mut x = self.rng_state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.rng_state = x;
+        (x >> 40) as f32 / (1u64 << 24) as f32
+    }
+
+    /// The image currently flowing into `port` of node `id` (from the last
+    /// evaluation), if any.
+    fn upstream_image(&self, id: ene::NodeId, port: &str) -> Option<Buffer> {
+        let cache = self.engine_cache.as_ref()?;
+        let node = self.state.graph.nodes.get(id)?;
+        let r = resolve_input(&self.state.graph, node, port, &cache.id_map)?;
+        match cache.engine.cached(r.node) {
+            Some(dgraph::Value::Image(b)) => Some(Buffer::clone(b)),
+            _ => None,
+        }
+    }
+
+    /// Palette Editor buttons: 0 shuffle, 1 from picture, 2 import, 3 export.
+    fn palette_action(&mut self, id: ene::NodeId, action: u8) {
+        let Some(node) = self.state.graph.nodes.get(id) else { return };
+        let mut cols = node.user_data.pal_colors.clone();
+        let mut locks = node.user_data.pal_locks.clone();
+        let count = node.user_data.pal_count;
+        locks.resize(cols.len(), false);
+        match action {
+            0 => {
+                for i in 0..cols.len() {
+                    if !locks[i] {
+                        let (r, g, b) = (self.rand01(), self.rand01(), self.rand01());
+                        cols[i] = [r, g, b, 1.0];
+                    }
+                }
+            }
+            1 => {
+                let Some(img) = self.upstream_image(id, "image") else {
+                    self.status = "Wire an image into the Palette Editor's input (and preview once) to grab its colours.".to_owned();
+                    return;
+                };
+                let src = dither_core::dither::palette::extract_palette(&img, count.max(1));
+                if cols.len() < src.len() {
+                    cols.resize(src.len(), [0.0, 0.0, 0.0, 1.0]);
+                    locks.resize(src.len(), false);
+                }
+                for (i, c) in src.into_iter().enumerate() {
+                    if !locks[i] {
+                        cols[i] = c;
+                    }
+                }
+            }
+            2 => {
+                let Some(path) = rfd::FileDialog::new().add_filter("Palette", &["hex", "gpl", "txt", "pal"]).pick_file() else {
+                    return;
+                };
+                match std::fs::read_to_string(&path) {
+                    Ok(text) => {
+                        let parsed = parse_palette_text(&text);
+                        if parsed.is_empty() {
+                            self.status = "No colours found in that file.".to_owned();
+                            return;
+                        }
+                        locks = vec![false; parsed.len()];
+                        cols = parsed;
+                    }
+                    Err(e) => {
+                        self.status = format!("Couldn't read palette: {e}");
+                        return;
+                    }
+                }
+            }
+            _ => {
+                let Some(path) = rfd::FileDialog::new()
+                    .add_filter("Hex list", &["hex"])
+                    .add_filter("GIMP palette", &["gpl"])
+                    .set_file_name("palette.hex")
+                    .save_file()
+                else {
+                    return;
+                };
+                let to8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+                let gpl = path.extension().is_some_and(|e| e == "gpl");
+                let mut out = String::new();
+                if gpl {
+                    out.push_str(&format!("GIMP Palette\nName: {}\n#\n", crate::brand::APP_NAME));
+                }
+                for c in &cols {
+                    let (r, g, b) = (to8(c[0]), to8(c[1]), to8(c[2]));
+                    if gpl {
+                        out.push_str(&format!("{r:3} {g:3} {b:3}\t#{r:02x}{g:02x}{b:02x}\n"));
+                    } else {
+                        out.push_str(&format!("{r:02x}{g:02x}{b:02x}\n"));
+                    }
+                }
+                self.status = match std::fs::write(&path, out) {
+                    Ok(()) => format!("Saved palette to {}", path.display()),
+                    Err(e) => format!("Couldn't save palette: {e}"),
+                };
+                return;
+            }
+        }
+        if let Some(node) = self.state.graph.nodes.get_mut(id) {
+            node.user_data.pal_colors = cols;
+            node.user_data.pal_locks = locks;
+        }
+        self.history_dirty = true;
+    }
+
+    /// Randomise every unlocked numeric setting of node `id`.
+    fn randomise_node(&mut self, id: ene::NodeId) {
+        let Some(node) = self.state.graph.nodes.get(id) else { return };
+        let template = node.user_data.template;
+        let locks = node.user_data.rand_locks.clone();
+        let mut d = node.user_data.clone();
+        for f in template.driver_fields() {
+            if locks.iter().any(|l| l == f) {
+                continue;
+            }
+            let cur = get_driver_field(&d, f);
+            let spec = template.fx_kind().and_then(|k| fx_index(f).and_then(|i| k.params().get(i)));
+            let r = self.rand01();
+            let v = match spec {
+                Some(sp) => {
+                    let v = sp.min + (sp.max - sp.min) * r;
+                    if sp.int {
+                        v.round()
+                    } else {
+                        v
+                    }
+                }
+                None if f.contains("seed") => (r * 999.0).round() + 1.0,
+                None if cur == 0.0 => r,
+                None => (cur * (0.5 + r)).max(0.0),
+            };
+            set_driver_field(&mut d, f, v);
+        }
+        if let Some(node) = self.state.graph.nodes.get_mut(id) {
+            node.user_data = d;
+        }
+        self.history_dirty = true;
+        self.status = "Randomised (Cmd/Ctrl+Z to undo).".to_owned();
+    }
+
+    /// Start pre-rendering every frame (video range, or the still's
+    /// animation) into the playback cache.
+    fn start_prerender(&mut self) {
+        let total = match &self.video_session {
+            Some(s) => {
+                let (a, b) = self.video_range().unwrap_or((0, s.frames.len().saturating_sub(1)));
+                (b + 1 - a) as u32
+            }
+            None => self.anim_frames.max(2),
+        };
+        self.playing = false;
+        self.play_cache_on = true;
+        self.play_cache.clear();
+        self.reset_feedback_trails();
+        self.prerender = Some((0, total));
+    }
+
+    /// Advance the pre-render by up to ~40 ms of frames per UI frame.
+    fn pump_prerender(&mut self, ctx: &egui::Context) {
+        let Some((mut next, total)) = self.prerender else { return };
+        ctx.request_repaint();
+        let start = std::time::Instant::now();
+        while next < total && start.elapsed().as_millis() < 40 {
+            let key = match self.video_session.is_some() {
+                true => {
+                    let first = self.video_range().map(|r| r.0).unwrap_or(0);
+                    let idx = first + next as usize;
+                    self.in_play_advance = true;
+                    self.set_working_frame(ctx, idx);
+                    self.in_play_advance = false;
+                    idx as u32
+                }
+                false => {
+                    let n = self.anim_frames.max(2);
+                    self.current_time = next as f32 / (n - 1) as f32;
+                    self.advance_feedback = true;
+                    self.in_play_advance = true;
+                    self.reevaluate(ctx);
+                    self.in_play_advance = false;
+                    next
+                }
+            };
+            if let Some(tex) = self.result_texture.clone() {
+                self.play_cache.insert(key, tex);
+            }
+            next += 1;
+        }
+        if next >= total {
+            self.prerender = None;
+            self.status = format!("Pre-rendered {total} frames -- press Play for full-speed playback.");
+        } else {
+            self.prerender = Some((next, total));
+        }
+    }
+
+    /// Left/Right arrows step the selected node's algorithm / pattern.
+    fn step_selected_algorithm(&mut self, ctx: &egui::Context, dir: i32) -> bool {
+        let sel = self.selected_existing();
+        if sel.len() != 1 {
+            return false;
+        }
+        let id = *sel.iter().next().unwrap();
+        let Some(node) = self.state.graph.nodes.get_mut(id) else { return false };
+        let d = &mut node.user_data;
+        let step = |cur: usize, n: usize| ((cur as i32 + dir).rem_euclid(n as i32)) as usize;
+        match d.template {
+            EditorNodeTemplate::ErrorDiffusion => {
+                let all = KernelChoice::ALL;
+                let i = all.iter().position(|k| *k == d.kernel_choice).unwrap_or(0);
+                d.kernel_choice = all[step(i, all.len())];
+                self.status = format!("Kernel: {}", d.kernel_choice.label());
+            }
+            EditorNodeTemplate::DitherLab => {
+                let n = dither_core::dither::fx::LAB_ALGOS.len();
+                let i = step(d.fx[0].round().max(0.0) as usize, n);
+                d.fx[0] = i as f32;
+                self.status = format!("Dither Lab: {}", dither_core::dither::fx::LAB_ALGOS[i]);
+            }
+            EditorNodeTemplate::TemporalNoise => {
+                let n = dither_core::dither::effects::TEMPORAL_PATTERNS.len();
+                d.temporal_pattern = step(d.temporal_pattern as usize, n) as u32;
+                self.status = format!("Pattern: {}", dither_core::dither::effects::TEMPORAL_PATTERNS[d.temporal_pattern as usize]);
+            }
+            _ => return false,
+        }
+        self.history_dirty = true;
+        self.reevaluate(ctx);
+        true
+    }
+
+    /// Simple mode: every node's settings as one list of sliders.
+    fn simple_mode_ui(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        ui.heading("Simple mode");
+        ui.label(egui::RichText::new("All the graph's settings in one place. Untick Simple in the toolbar to see the nodes.").small().weak());
+        let order: Vec<ene::NodeId> = self.state.node_order.iter().copied().collect();
+        let mut changed = false;
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            for id in order {
+                let Some(node) = self.state.graph.nodes.get_mut(id) else { continue };
+                let t = node.user_data.template;
+                let fields = t.driver_fields();
+                if fields.is_empty() {
+                    continue;
+                }
+                egui::CollapsingHeader::new(t.label()).id_salt(("simple", id)).default_open(true).show(ui, |ui| {
+                    for f in fields {
+                        let mut v = get_driver_field(&node.user_data, f);
+                        let spec = t.fx_kind().and_then(|k| fx_index(f).and_then(|i| k.params().get(i)));
+                        let name = pretty_field_for(t, f);
+                        let r = match spec {
+                            Some(sp) => ui.add(egui::Slider::new(&mut v, sp.min..=sp.max).text(name)),
+                            None => ui.add(egui::DragValue::new(&mut v).speed(0.05).prefix(format!("{name} "))),
+                        };
+                        if r.changed() {
+                            set_driver_field(&mut node.user_data, f, v);
+                            changed = true;
+                        }
+                    }
+                });
+            }
+        });
+        if changed {
+            self.history_dirty = true;
+            self.reevaluate(ctx);
+        }
+    }
+
+    /// Overview of the whole graph in the canvas corner; click to jump.
+    fn draw_minimap(&mut self, ui: &mut egui::Ui, editor_rect: egui::Rect) {
+        let positions: Vec<egui::Pos2> = self.state.node_order.iter().filter_map(|id| self.state.node_positions.get(*id).copied()).collect();
+        if positions.is_empty() {
+            return;
+        }
+        let node = egui::vec2(240.0, 200.0);
+        let mut bb = egui::Rect::from_min_size(positions[0], node);
+        for p in &positions {
+            bb = bb.union(egui::Rect::from_min_size(*p, node));
+        }
+        let zoom = self.state.pan_zoom.zoom.max(0.1);
+        let view = egui::Rect::from_min_size((-self.state.pan_zoom.pan).to_pos2(), editor_rect.size() / zoom);
+        bb = bb.union(view);
+        let mm = egui::Rect::from_min_size(editor_rect.right_bottom() - egui::vec2(176.0, 126.0), egui::vec2(166.0, 116.0));
+        let sc = (mm.width() / bb.width()).min(mm.height() / bb.height());
+        let to_mm = |p: egui::Pos2| mm.min + (p - bb.min) * sc;
+        let painter = ui.painter_at(mm.expand(2.0));
+        painter.rect_filled(mm, egui::CornerRadius::same(4), egui::Color32::from_black_alpha(170));
+        for p in &positions {
+            painter.rect_filled(egui::Rect::from_min_size(to_mm(*p), node * sc), egui::CornerRadius::same(1), egui::Color32::from_gray(150));
+        }
+        let vr = egui::Rect::from_min_max(to_mm(view.min), to_mm(view.max));
+        painter.line_segment([vr.left_top(), vr.right_top()], egui::Stroke::new(1.0_f32, egui::Color32::WHITE));
+        painter.line_segment([vr.right_top(), vr.right_bottom()], egui::Stroke::new(1.0_f32, egui::Color32::WHITE));
+        painter.line_segment([vr.right_bottom(), vr.left_bottom()], egui::Stroke::new(1.0_f32, egui::Color32::WHITE));
+        painter.line_segment([vr.left_bottom(), vr.left_top()], egui::Stroke::new(1.0_f32, egui::Color32::WHITE));
+        let resp = ui.interact(mm, ui.id().with("minimap"), egui::Sense::click_and_drag());
+        if let Some(pos) = resp.interact_pointer_pos().filter(|_| resp.clicked() || resp.dragged()) {
+            let g = bb.min + (pos - mm.min) / sc;
+            self.state.pan_zoom.pan = -(g.to_vec2() - view.size() * 0.5);
+        }
+    }
+
+    /// Fit every node into view (F).
+    fn frame_all(&mut self) {
+        let positions: Vec<egui::Pos2> = self.state.node_order.iter().filter_map(|id| self.state.node_positions.get(*id).copied()).collect();
+        if positions.is_empty() || self.last_editor_rect.width() <= 0.0 {
+            return;
+        }
+        let node = egui::vec2(240.0, 220.0);
+        let mut bb = egui::Rect::from_min_size(positions[0], node);
+        for p in &positions {
+            bb = bb.union(egui::Rect::from_min_size(*p, node));
+        }
+        let area = self.last_editor_rect.size();
+        let zoom = (area.x / (bb.width() + 80.0)).min(area.y / (bb.height() + 80.0)).clamp(0.6, 1.6);
+        self.state.pan_zoom.zoom = zoom;
+        let view = area / zoom;
+        self.state.pan_zoom.pan = -(bb.center().to_vec2() - view * 0.5);
+    }
+
+    /// Optional separate window showing just the preview (second screen).
+    fn preview_popout_window(&mut self, ctx: &egui::Context) {
+        if !self.preview_popout || self.headless {
+            return;
+        }
+        let tex = self.result_texture.clone();
+        let mut close = false;
+        ctx.show_viewport_immediate(
+            egui::ViewportId::from_hash_of("dither_preview_popout"),
+            egui::ViewportBuilder::default()
+                .with_title(format!("{} - preview", crate::brand::APP_NAME))
+                .with_inner_size([900.0, 650.0])
+                .with_fullscreen(self.performance),
+            |ctx, _class| {
+                // A separate viewport has no parent Ui to show_inside().
+                #[allow(deprecated)]
+                egui::CentralPanel::default().show(ctx, |ui| match &tex {
+                    Some(t) => {
+                        let size = fit_within(t.size_vec2(), ui.available_size());
+                        ui.centered_and_justified(|ui| {
+                            ui.image((t.id(), size));
+                        });
+                    }
+                    None => {
+                        ui.label("No preview yet.");
+                    }
+                });
+                if ctx.input(|i| i.viewport().close_requested()) {
+                    close = true;
+                }
+            },
+        );
+        if close {
+            self.preview_popout = false;
+        }
+    }
+
+    /// Export the last result as plotter/laser paths (horizontal strokes
+    /// over dark pixels, joined per row).
+    fn export_plotter_svg(&mut self) {
+        let Some(img) = self.last_result.clone() else { return };
+        let Some(path) = rfd::FileDialog::new().add_filter("SVG", &["svg"]).set_file_name("plot.svg").save_file() else {
+            return;
+        };
+        let (w, h) = (img.width as usize, img.height as usize);
+        let mut d = String::new();
+        let mut strokes = 0usize;
+        for y in 0..h {
+            let mut x = 0;
+            while x < w {
+                let o = (y * w + x) * 4;
+                let l = (0.299 * img.pixels[o] as f32 + 0.587 * img.pixels[o + 1] as f32 + 0.114 * img.pixels[o + 2] as f32) / 255.0;
+                if l < 0.5 {
+                    let start = x;
+                    while x < w {
+                        let o2 = (y * w + x) * 4;
+                        let l2 = (0.299 * img.pixels[o2] as f32 + 0.587 * img.pixels[o2 + 1] as f32 + 0.114 * img.pixels[o2 + 2] as f32) / 255.0;
+                        if l2 >= 0.5 {
+                            break;
+                        }
+                        x += 1;
+                    }
+                    d.push_str(&format!("M{start} {}.5H{x}", y));
+                    strokes += 1;
+                } else {
+                    x += 1;
+                }
+            }
+        }
+        let svg = format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w}\" height=\"{h}\" viewBox=\"0 0 {w} {h}\"><path d=\"{d}\" fill=\"none\" stroke=\"black\" stroke-width=\"1\" stroke-linecap=\"round\"/></svg>"
+        );
+        self.status = match std::fs::write(&path, svg) {
+            Ok(()) => format!("Saved {strokes} plotter strokes to {}", path.display()),
+            Err(e) => format!("Couldn't save: {e}"),
+        };
+    }
+
+    /// Remember a project in the recent list (start screen).
+    pub fn note_recent(&mut self, path: &std::path::Path) {
+        self.recent.retain(|p| p != path);
+        self.recent.insert(0, path.to_path_buf());
+        self.recent.truncate(8);
+        set_setting(
+            "recent",
+            serde_json::Value::Array(self.recent.iter().map(|p| serde_json::json!(p.to_string_lossy())).collect()),
+        );
+    }
+
+    fn toggle_play(&mut self) {
+        self.playing = !self.playing;
+        self.play_clock = None;
+        self.play_accum = 0.0;
+        self.play_last_frame = None;
+        self.status = if self.playing { "Playing (Shift+Space to pause).".to_owned() } else { "Paused.".to_owned() };
+    }
+
+    /// Advance playback by one frame when it's due. Always steps exactly
+    /// one frame (never skips), so Feedback / Datamosh / Time Displace see
+    /// every frame; if the graph is slower than the clip's fps, playback
+    /// simply runs slower.
+    fn play_tick(&mut self, ctx: &egui::Context) {
+        if !self.playing || self.render_job.is_some() {
+            self.play_clock = None;
+            return;
+        }
+        ctx.request_repaint();
+        let now = std::time::Instant::now();
+        let dt = self.play_clock.map(|t| now.duration_since(t).as_secs_f32()).unwrap_or(0.0);
+        self.play_clock = Some(now);
+        let fps = match &self.video_session {
+            Some(s) => crate::video::fps_value(&s.fps) as f32,
+            None => self.anim_fps,
+        };
+        let period = 1.0 / fps.max(1.0);
+        self.play_accum = (self.play_accum + dt).min(period * 2.0);
+        if self.play_accum < period && self.play_last_frame.is_some() {
+            return;
+        }
+        self.play_accum = (self.play_accum - period).max(0.0);
+        if let Some(last) = self.play_last_frame {
+            let inst = 1.0 / now.duration_since(last).as_secs_f32().max(1e-3);
+            self.play_fps = if self.play_fps <= 0.0 { inst } else { self.play_fps * 0.85 + inst * 0.15 };
+        }
+        self.play_last_frame = Some(now);
+        if let Some(n) = self.video_session.as_ref().map(|s| s.frames.len()) {
+            if n < 2 {
+                self.playing = false;
+                return;
+            }
+            let (first, last) = self.video_range().unwrap_or((0, n - 1));
+            let next = self.video_frame + 1;
+            let target = if self.video_frame < first || next > last {
+                if self.play_loop || self.video_frame < first {
+                    first
+                } else {
+                    self.playing = false;
+                    return;
+                }
+            } else {
+                next
+            };
+            if self.play_cache_on {
+                if let Some(tex) = self.play_cache.get(&(target as u32)).cloned() {
+                    self.video_frame = target;
+                    self.current_time = if n > 1 { target as f32 / (n - 1) as f32 } else { 0.0 };
+                    self.result_texture = Some(tex);
+                    return;
+                }
+            }
+            if target == first {
+                self.reset_feedback_trails();
+            }
+            self.in_play_advance = true;
+            self.set_working_frame(ctx, target);
+            self.in_play_advance = false;
+            if self.play_cache_on && self.play_cache.len() < 4000 {
+                if let Some(tex) = self.result_texture.clone() {
+                    self.play_cache.insert(target as u32, tex);
+                }
+            }
+        } else {
+            let n = self.anim_frames.max(2);
+            let next = self.timeline_frame() + 1;
+            let frame = if next >= n {
+                if !self.play_loop {
+                    self.playing = false;
+                    return;
+                }
+                self.reset_feedback_trails();
+                0
+            } else {
+                next
+            };
+            self.current_time = frame as f32 / (n - 1) as f32;
+            if self.play_cache_on {
+                if let Some(tex) = self.play_cache.get(&frame).cloned() {
+                    self.result_texture = Some(tex);
+                    return;
+                }
+            }
+            self.advance_feedback = true;
+            self.in_play_advance = true;
+            self.reevaluate(ctx);
+            self.in_play_advance = false;
+            if self.play_cache_on && self.play_cache.len() < 4000 {
+                if let Some(tex) = self.result_texture.clone() {
+                    self.play_cache.insert(frame, tex);
+                }
+            }
+        }
+    }
+
+    /// Make the first selected image-producing node the A/B compare
+    /// target. Returns whether anything changed.
+    fn set_compare_from_selection(&mut self) -> bool {
+        let pick = self.selected_existing().into_iter().find(|id| {
+            self.state.graph.nodes.get(*id).is_some_and(|n| {
+                n.user_data.template == EditorNodeTemplate::ImageOutput
+                    || n.user_data.template.ports().1.first() == Some(&"image")
+            })
+        });
+        match pick {
+            Some(id) => {
+                self.compare_output = Some(id);
+                self.status = "Comparing: drag the wipe slider in the Preview panel (Shift+P sets, x clears).".to_owned();
+                true
+            }
+            None => {
+                self.status = "Select a node with an image output, then press Shift+P to compare it.".to_owned();
+                false
+            }
+        }
+    }
+
+    /// Evaluate the compare node and wipe it against `base` (the active
+    /// output) for display. `None` when compare is off or not an image.
+    fn compare_composite(
+        &self,
+        engine: &mut dgraph::Graph,
+        id_map: &HashMap<ene::NodeId, dgraph::NodeId>,
+        base: &Buffer,
+        gpu: Option<&dyn dgraph::GpuAccelerator>,
+        active: ene::NodeId,
+    ) -> Option<Buffer> {
+        let cmp = self.compare_output?;
+        if cmp == active {
+            return None;
+        }
+        let id = *id_map.get(&cmp)?;
+        let other = match engine.evaluate_with_gpu(id, gpu) {
+            Ok(dgraph::Value::Image(b)) => b,
+            _ => return None,
+        };
+        let (w, h) = (base.width, base.height);
+        let other = dither_core::dither::crossmod::fit(&other, w, h);
+        let mut out = base.clone();
+        let split = if self.compare_vertical {
+            (self.compare_wipe.clamp(0.0, 1.0) * w as f32) as u32
+        } else {
+            (self.compare_wipe.clamp(0.0, 1.0) * h as f32) as u32
+        };
+        for y in 0..h {
+            for x in 0..w {
+                let along = if self.compare_vertical { x } else { y };
+                let o = ((y * w + x) * 4) as usize;
+                if along == split || along + 1 == split {
+                    out.pixels[o..o + 3].copy_from_slice(&[255, 255, 255]);
+                } else if along > split {
+                    out.pixels[o..o + 4].copy_from_slice(&other.pixels[o..o + 4]);
+                }
+            }
+        }
+        Some(out)
+    }
+
     pub fn load_project(&mut self, ctx: &egui::Context, path: &std::path::Path) -> Result<Option<PathBuf>, String> {
         let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+        self.group_stack.clear();
+        self.group_input_images = [None, None];
         let project: ProjectFile = serde_json::from_str(&text).map_err(|e| e.to_string())?;
 
         if project.version != ProjectFile::CURRENT_VERSION {
@@ -4219,16 +11708,115 @@ impl NodeEditorScreen {
             ));
         }
 
+        let source = self.apply_project(ctx, &project, false, true);
+        self.note_recent(path);
+        self.reset_history();
+        self.status = format!("Loaded project from {}", path.display());
+        Ok(source)
+    }
+
+    /// Replace the whole graph with `project`. With `carry`, every node's
+    /// runtime-only data (loaded image + its path, GIF frames, feedback
+    /// trail) is moved over from the outgoing graph by `uid`, and the
+    /// view's pan/zoom is kept -- that's how undo/redo/delete rebuild the
+    /// graph without touching the disk. Without it (opening a file), the
+    /// project's source image is reloaded from disk. `full_res` evaluates
+    /// at export quality (file loads) instead of the preview downscale.
+    fn apply_project(&mut self, ctx: &egui::Context, project: &ProjectFile, carry: bool, full_res: bool) -> Option<PathBuf> {
+        self.soundtrack = project
+            .soundtrack_path
+            .as_ref()
+            .and_then(|p| load_audio_envelope(p, false).ok().map(|e| (p.clone(), e)));
+        let mut carried: HashMap<u64, RuntimeData> = HashMap::new();
+        if carry {
+            for (_, node) in self.state.graph.nodes.iter_mut() {
+                let d = &mut node.user_data;
+                carried.insert(
+                    d.uid,
+                    (d.image.take(), d.image_path.take(), d.gif_frames.take(), d.gif_frame_index, d.feedback_prev.take()),
+                );
+            }
+        }
+        let (pan, zoom) = (self.state.pan_zoom.pan, self.state.pan_zoom.zoom);
+
         self.state = ene::GraphEditorState::new(1.0);
+        self.engine_cache = None;
+        if carry {
+            self.state.pan_zoom.pan = pan;
+            self.state.pan_zoom.zoom = zoom;
+        }
         self.active_output = None;
         self.result_texture = None;
         self.last_result = None;
+        self.linear_dither = project.linear_dither;
 
+        let id_by_local = self.add_project_nodes(project, egui::Vec2::ZERO, true);
+
+        if carry {
+            for (_, node) in self.state.graph.nodes.iter_mut() {
+                let uid = node.user_data.uid;
+                let runtime = carried.remove(&uid).or_else(|| {
+                    self.runtime_stash_order.retain(|u| *u != uid);
+                    self.runtime_stash.remove(&uid)
+                });
+                if let Some((image, image_path, gif_frames, gif_frame_index, feedback_prev)) = runtime {
+                    let d = &mut node.user_data;
+                    d.image = image;
+                    d.image_path = image_path;
+                    d.gif_frames = gif_frames;
+                    d.gif_frame_index = gif_frame_index;
+                    d.feedback_prev = feedback_prev;
+                }
+            }
+            // Nodes that didn't survive (deleted): keep their data for undo.
+            for (uid, data) in carried {
+                self.stash_put(uid, data);
+            }
+        } else {
+            // Reload the source image (if any) into the first Image Input
+            // node -- projects only store its path, not its pixels.
+            if let Some(image_path) = &project.source_image_path {
+                if let Ok(img) = image::open(image_path) {
+                    let buffer = Buffer::from_dynamic_image(&img);
+                    let input_local_id = project
+                        .nodes
+                        .iter()
+                        .find(|n| n.template == EditorNodeTemplate::ImageInput)
+                        .map(|n| n.id);
+                    if let Some(input_id) = input_local_id.and_then(|local| id_by_local.get(&local)).copied() {
+                        if let Some(node) = self.state.graph.nodes.get_mut(input_id) {
+                            node.user_data.image = Some(buffer);
+                            node.user_data.image_path = Some(image_path.clone());
+                        }
+                    }
+                }
+            }
+        }
+
+        self.active_output = project.active_output.and_then(|idx| id_by_local.get(&idx).copied());
+        if full_res {
+            self.reevaluate_scaled(ctx, 1);
+        } else {
+            self.reevaluate(ctx);
+        }
+        project.source_image_path.clone()
+    }
+
+    /// Add every node + connection in `project` to the *current* graph
+    /// (nothing is cleared), positions shifted by `offset`. Returns the
+    /// project-local index -> new editor node id map. `keep_uids` reuses
+    /// the saved uids (restores); `false` gives the new nodes fresh ones
+    /// (duplicates / inserted groups are new nodes).
+    fn add_project_nodes(&mut self, project: &ProjectFile, offset: egui::Vec2, keep_uids: bool) -> HashMap<usize, ene::NodeId> {
         let mut id_by_local: HashMap<usize, ene::NodeId> = HashMap::new();
 
         for pnode in &project.nodes {
-            let node_id = self.add_node_from_template(pnode.template, egui::pos2(pnode.x, pnode.y));
+            let node_id = self.add_node_from_template(pnode.template, egui::pos2(pnode.x + offset.x, pnode.y + offset.y));
             if let Some(node) = self.state.graph.nodes.get_mut(node_id) {
+                if keep_uids && pnode.uid != 0 {
+                    node.user_data.uid = pnode.uid;
+                    reserve_node_uid(pnode.uid);
+                }
                 node.user_data.kernel_choice = pnode.kernel_choice;
                 node.user_data.bayer_size = pnode.bayer_size;
                 node.user_data.line_scale = pnode.line_scale;
@@ -4329,6 +11917,173 @@ impl NodeEditorScreen {
                 node.user_data.mod_b_const = pnode.mod_b_const;
                 node.user_data.mod_mix = pnode.mod_mix;
                 node.user_data.show_modulation = pnode.show_modulation;
+                node.user_data.curve_points = pnode.curve_points.clone();
+                node.user_data.contour_bands = pnode.contour_bands;
+                node.user_data.contour_thickness = pnode.contour_thickness;
+                node.user_data.contour_invert = pnode.contour_invert;
+                node.user_data.halftone_cell = pnode.halftone_cell;
+                node.user_data.halftone_angle = pnode.halftone_angle;
+                node.user_data.halftone_invert = pnode.halftone_invert;
+                node.user_data.chroma_amount = pnode.chroma_amount;
+                node.user_data.bloom_threshold = pnode.bloom_threshold;
+                node.user_data.bloom_intensity = pnode.bloom_intensity;
+                node.user_data.channel_kind = pnode.channel_kind;
+                node.user_data.join_mode = pnode.join_mode;
+                node.user_data.palette_preset = pnode.palette_preset;
+                node.user_data.cmyk_cell = pnode.cmyk_cell;
+                node.user_data.error_serpentine = pnode.error_serpentine;
+                node.user_data.flow_spacing = pnode.flow_spacing;
+                node.user_data.flow_length = pnode.flow_length;
+                node.user_data.flow_invert = pnode.flow_invert;
+                node.user_data.ascii_cell = pnode.ascii_cell;
+                node.user_data.ascii_invert = pnode.ascii_invert;
+                node.user_data.jpeg_quality = pnode.jpeg_quality;
+                node.user_data.jpeg_block_shift = pnode.jpeg_block_shift;
+                node.user_data.jpeg_corruption = pnode.jpeg_corruption;
+                node.user_data.jpeg_seed = pnode.jpeg_seed;
+                node.user_data.line_spacing = pnode.line_spacing;
+                node.user_data.line_thickness = pnode.line_thickness;
+                node.user_data.line_amount = pnode.line_amount;
+                node.user_data.line_vertical = pnode.line_vertical;
+                node.user_data.line_invert = pnode.line_invert;
+                node.user_data.line_dot_spacing = pnode.line_dot_spacing;
+                node.user_data.line_noise_amount = pnode.line_noise_amount;
+                node.user_data.line_noise_length = pnode.line_noise_length;
+                node.user_data.line_noise_speed = pnode.line_noise_speed;
+                node.user_data.line_noise_spike = pnode.line_noise_spike;
+                node.user_data.line_noise_seed = pnode.line_noise_seed;
+                node.user_data.bypassed = pnode.bypassed;
+                node.user_data.effect_mask_invert = pnode.effect_mask_invert;
+                node.user_data.effect_mask_feather = pnode.effect_mask_feather;
+                node.user_data.effect_mask_amount = pnode.effect_mask_amount;
+                node.user_data.switch_use_b = pnode.switch_use_b;
+                node.user_data.tone_curve_points = pnode.tone_curve_points.clone();
+                node.user_data.tone_channel = pnode.tone_channel;
+                node.user_data.halftone_shape = pnode.halftone_shape;
+                node.user_data.warp_cx = pnode.warp_cx;
+                node.user_data.warp_cy = pnode.warp_cy;
+                node.user_data.polar_to_polar = pnode.polar_to_polar;
+                node.user_data.kaleido_segments = pnode.kaleido_segments;
+                node.user_data.kaleido_angle = pnode.kaleido_angle;
+                node.user_data.twirl_strength = pnode.twirl_strength;
+                node.user_data.twirl_radius = pnode.twirl_radius;
+                node.user_data.temporal_scale = pnode.temporal_scale;
+                node.user_data.temporal_seed = pnode.temporal_seed;
+                node.user_data.temporal_speed = pnode.temporal_speed;
+                node.user_data.feedback_decay = pnode.feedback_decay;
+                node.user_data.feedback_mode = pnode.feedback_mode;
+                node.user_data.mosh_block = pnode.mosh_block;
+                node.user_data.mosh_search = pnode.mosh_search;
+                node.user_data.mosh_amplify = pnode.mosh_amplify;
+                node.user_data.mosh_residual = pnode.mosh_residual;
+                node.user_data.mosh_heal = pnode.mosh_heal;
+                node.user_data.mosh_start = pnode.mosh_start;
+                node.user_data.mosh_refresh = pnode.mosh_refresh;
+                node.user_data.modmix_mode = pnode.modmix_mode;
+                node.user_data.modmix_amount = pnode.modmix_amount;
+                node.user_data.modmix_invert = pnode.modmix_invert;
+                node.user_data.sig_op = pnode.sig_op;
+                node.user_data.sig_depth = pnode.sig_depth;
+                node.user_data.sig_freq = pnode.sig_freq;
+                node.user_data.sig_angle = pnode.sig_angle;
+                node.user_data.xfer_mode = pnode.xfer_mode;
+                node.user_data.xfer_amount = pnode.xfer_amount;
+                node.user_data.xfer_radius = pnode.xfer_radius;
+                node.user_data.lfo_shape = pnode.lfo_shape;
+                node.user_data.lfo_rate = pnode.lfo_rate;
+                node.user_data.lfo_phase = pnode.lfo_phase;
+                node.user_data.lfo_duty = pnode.lfo_duty;
+                node.user_data.lfo_min = pnode.lfo_min;
+                node.user_data.lfo_max = pnode.lfo_max;
+                node.user_data.lfo_seed = pnode.lfo_seed;
+                node.user_data.beat_sensitivity = pnode.beat_sensitivity;
+                node.user_data.beat_min_gap = pnode.beat_min_gap;
+                node.user_data.beat_use_bpm = pnode.beat_use_bpm;
+                node.user_data.beat_bpm = pnode.beat_bpm;
+                node.user_data.beat_attack = pnode.beat_attack;
+                node.user_data.beat_decay = pnode.beat_decay;
+                node.user_data.stats_kind = pnode.stats_kind;
+                node.user_data.stats_gain = pnode.stats_gain;
+                node.user_data.stats_invert = pnode.stats_invert;
+                node.user_data.slit_mode = pnode.slit_mode;
+                node.user_data.slit_depth = pnode.slit_depth;
+                node.user_data.slit_block = pnode.slit_block;
+                node.user_data.slit_smooth = pnode.slit_smooth;
+                node.user_data.vhs_bleed = pnode.vhs_bleed;
+                node.user_data.vhs_tracking = pnode.vhs_tracking;
+                node.user_data.vhs_noise = pnode.vhs_noise;
+                node.user_data.vhs_wobble = pnode.vhs_wobble;
+                node.user_data.vhs_fade = pnode.vhs_fade;
+                node.user_data.vhs_seed = pnode.vhs_seed;
+                node.user_data.pattern_equalize = pnode.pattern_equalize;
+                node.user_data.group_project = pnode.group_project.as_ref().map(|p| std::sync::Arc::new((**p).clone()));
+                node.user_data.group_name = pnode.group_name.clone();
+                node.user_data.group_knobs = pnode.group_knobs;
+                node.user_data.knob_index = pnode.knob_index;
+                node.user_data.knob_value = pnode.knob_value;
+                node.user_data.drivers = pnode.drivers.clone();
+                node.user_data.picker_source_b = pnode.picker_source_b;
+                node.user_data.picker_relative = pnode.picker_relative;
+                node.user_data.picker_frame = pnode.picker_frame;
+                node.user_data.video_trim_start = pnode.video_trim_start;
+                node.user_data.video_trim_end = pnode.video_trim_end;
+                node.user_data.mask_shape = pnode.mask_shape;
+                node.user_data.mask_cx = pnode.mask_cx;
+                node.user_data.mask_cy = pnode.mask_cy;
+                node.user_data.mask_w = pnode.mask_w;
+                node.user_data.mask_h = pnode.mask_h;
+                node.user_data.mask_angle = pnode.mask_angle;
+                node.user_data.mask_feather = pnode.mask_feather;
+                node.user_data.shape_invert = pnode.shape_invert;
+                node.user_data.paint_soft = pnode.paint_soft;
+                node.user_data.paint_brush = pnode.paint_brush;
+                node.user_data.paint_invert = pnode.paint_invert;
+                node.user_data.live_w = pnode.live_w;
+                node.user_data.live_h = pnode.live_h;
+                node.user_data.live_fps = pnode.live_fps;
+                node.user_data.paint_strokes = pnode.paint_strokes.clone();
+                node.user_data.script_r = pnode.script_r.clone();
+                node.user_data.script_g = pnode.script_g.clone();
+                node.user_data.script_b = pnode.script_b.clone();
+                node.user_data.live_device = pnode.live_device.clone();
+                node.user_data.ctrl_key = pnode.ctrl_key.clone();
+                node.user_data.jitter_band = pnode.jitter_band;
+                node.user_data.jitter_amount = pnode.jitter_amount;
+                node.user_data.jitter_flicker = pnode.jitter_flicker;
+                node.user_data.jitter_hold = pnode.jitter_hold;
+                node.user_data.jitter_seed = pnode.jitter_seed;
+                if pnode.template == EditorNodeTemplate::PaletteEditor {
+                    node.user_data.pal_colors = pnode.pal_colors.clone();
+                    node.user_data.pal_locks = pnode.pal_locks.clone();
+                }
+                node.user_data.pal_count = pnode.pal_count;
+                node.user_data.pal_bits = pnode.pal_bits;
+                node.user_data.pal_live = pnode.pal_live;
+                node.user_data.temporal_pattern = pnode.temporal_pattern;
+                node.user_data.rand_locks = pnode.rand_locks.clone();
+                node.user_data.collapsed = pnode.collapsed;
+                if pnode.template.fx_kind().is_some() {
+                    node.user_data.fx = pnode.fx;
+                    node.user_data.fx_text = pnode.fx_text.clone();
+                }
+                node.user_data.noise_kind = pnode.noise_kind;
+                node.user_data.noise_scale = pnode.noise_scale;
+                node.user_data.noise_octaves = pnode.noise_octaves;
+                node.user_data.noise_gen_seed = pnode.noise_gen_seed;
+                node.user_data.noise_speed = pnode.noise_speed;
+                node.user_data.ramp_stops = pnode.ramp_stops.clone();
+                node.user_data.lut_mix = pnode.lut_mix;
+                node.user_data.lut_path = pnode.lut_path.clone();
+                // The table itself isn't saved -- re-read it from its file
+                // (served from the in-memory cache on undo/redo).
+                node.user_data.lut = pnode.lut_path.as_ref().and_then(|p| load_lut_file(p, false).ok());
+                node.user_data.audio_path = pnode.audio_path.clone();
+                node.user_data.audio_band = pnode.audio_band;
+                node.user_data.audio_gain = pnode.audio_gain;
+                node.user_data.audio_smooth = pnode.audio_smooth;
+                node.user_data.audio_floor = pnode.audio_floor;
+                node.user_data.audio_for_export = pnode.audio_for_export;
+                node.user_data.audio_env = pnode.audio_path.as_ref().and_then(|p| load_audio_envelope(p, false).ok());
             }
             // `add_node_from_template` above already built this node's
             // ports using its freshly-*defaulted* user_data (before the
@@ -4383,36 +12138,61 @@ impl NodeEditorScreen {
             self.connect(from_id, &conn.from_port, to_id, &conn.to_port);
         }
 
-        // Reload the source image (if any) into the first Image Input
-        // node -- projects only store its path, not its pixels.
-        if let Some(image_path) = &project.source_image_path {
-            if let Ok(img) = image::open(image_path) {
-                let buffer = Buffer::from_dynamic_image(&img);
-                let input_local_id = project
-                    .nodes
-                    .iter()
-                    .find(|n| n.template == EditorNodeTemplate::ImageInput)
-                    .map(|n| n.id);
-                if let Some(input_id) = input_local_id.and_then(|local| id_by_local.get(&local)).copied() {
-                    if let Some(node) = self.state.graph.nodes.get_mut(input_id) {
-                        node.user_data.image = Some(buffer);
-                        node.user_data.image_path = Some(image_path.clone());
-                    }
-                }
-            }
-        }
-
-        self.active_output = project.active_output.and_then(|idx| id_by_local.get(&idx).copied());
-
-        self.status = format!("Loaded project from {}", path.display());
-        // Full resolution on load so the shared `self.result` is export-
-        // quality; interactive edits afterward use the preview downscale.
-        self.reevaluate_scaled(ctx, 1);
-
-        Ok(project.source_image_path)
+        id_by_local
     }
 
     pub fn ui(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        let theme_key = self.theme as u16 * 100 + self.accent as u16;
+        if self.applied_theme != Some(theme_key) && !self.headless {
+            apply_theme_accent(ctx, self.theme, Some(self.accent as usize));
+            self.applied_theme = Some(theme_key);
+        }
+        self.preview_popout_window(ctx);
+        self.pump_render_job(ctx);
+        self.pump_prerender(ctx);
+        self.poll_background_render(ctx);
+        if self.pending_reeval && !self.preview_paused && !ctx.input(|i| i.pointer.any_down()) {
+            self.pending_reeval = false;
+            self.reevaluate(ctx);
+        }
+        self.poll_video_load(ctx);
+        self.play_tick(ctx);
+        self.update_live_and_controls(ctx);
+        self.templates_window(ctx);
+        self.welcome_window(ctx);
+        self.settings_window(ctx);
+        self.help_window(ctx);
+        if self.render_job.is_none() {
+            self.handle_shortcuts(ctx);
+            if let Some(g) = self.pending_ungroup.take() {
+                self.ungroup(ctx, g);
+            }
+            if let Some(g) = self.pending_open_group.take() {
+                self.enter_group(ctx, g);
+            }
+            if let Some(b) = self.pending_video_dialog.take() {
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("Video", &["mp4", "mov", "mkv", "avi", "webm", "m4v"])
+                    .pick_file()
+                {
+                    if b {
+                        self.load_video_b(ctx, path);
+                    } else {
+                        self.status = "Extracting video frames...".to_owned();
+                        self.load_video(ctx, path);
+                    }
+                }
+            }
+            self.ensure_active_output(ctx);
+            if !self.group_stack.is_empty()
+                && self.add_menu.is_none()
+                && !ctx.egui_wants_keyboard_input()
+                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+            {
+                self.exit_group(ctx);
+            }
+        }
+
         // View controls. Traced this round: `egui_node_editor`'s own
         // drag-to-pan only fires on a *middle-mouse-button* drag over
         // empty canvas (confirmed straight from its source,
@@ -4435,72 +12215,92 @@ impl NodeEditorScreen {
         // explanation.
         egui::Panel::top("node_editor_toolbar").show_inside(ui, |ui| {
             ui.vertical(|ui| {
+                if let Some(frame) = self.group_stack.last() {
+                    let name = frame.name.clone();
+                    let mut back = false;
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(format!("Editing inside group \"{name}\""))
+                                .strong()
+                                .color(egui::Color32::from_rgb(255, 200, 80)),
+                        );
+                        if ui.button("Back to parent").on_hover_text("Esc").clicked() {
+                            back = true;
+                        }
+                    });
+                    if back {
+                        self.exit_group(ctx);
+                    }
+                }
                 ui.horizontal(|ui| {
-                    ui.label("Zoom:");
-                    if ui.button("-").clicked() {
-                        self.state.pan_zoom.zoom = (self.state.pan_zoom.zoom / 1.15).clamp(0.6, 1.6);
+                    ui.toggle_value(&mut self.simple_mode, "Simple").on_hover_text("All settings as one list of sliders, no wiring");
+                    if ui.button("Fit").on_hover_text("Fit all nodes in view (F)").clicked() {
+                        self.frame_all();
                     }
-                    if ui.button("+").clicked() {
-                        self.state.pan_zoom.zoom = (self.state.pan_zoom.zoom * 1.15).clamp(0.6, 1.6);
+                    if ui.button("Randomise").on_hover_text("Randomise the selected nodes' unlocked settings (Shift+R)").clicked() {
+                        for id in self.selected_existing() {
+                            self.randomise_node(id);
+                        }
+                        self.reevaluate(ctx);
                     }
-                    ui.label(format!("{:.0}%", self.state.pan_zoom.zoom * 100.0));
-                    ui.separator();
-                    ui.label("Pan:");
-                    let pan_step = 120.0 / self.state.pan_zoom.zoom.max(0.1);
-                    // Plain ASCII labels rather than the Unicode arrow
-                    // glyphs from last round (U+2190 etc) -- those didn't
-                    // render ("icons don't load"), almost certainly
-                    // because egui's default embedded font doesn't
-                    // include that glyph range. Plain text is guaranteed
-                    // to render in any font.
-                    if ui.button("Left").clicked() {
-                        self.state.pan_zoom.pan.x += pan_step;
+                    if ui.button("Settings").on_hover_text("View, GPU, groups and other options").clicked() {
+                        self.settings_open = !self.settings_open;
                     }
-                    if ui.button("Right").clicked() {
-                        self.state.pan_zoom.pan.x -= pan_step;
-                    }
-                    if ui.button("Up").clicked() {
-                        self.state.pan_zoom.pan.y += pan_step;
-                    }
-                    if ui.button("Down").clicked() {
-                        self.state.pan_zoom.pan.y -= pan_step;
-                    }
-                    if ui.button("Reset View").clicked() {
-                        self.state.pan_zoom.zoom = 1.0;
-                        self.state.pan_zoom.pan = egui::Vec2::ZERO;
-                    }
+                    ui.menu_button("Help", |ui| self.help_menu(ui));
                     ui.separator();
                     if ui.button("Clean Up").clicked() {
                         self.clean_up_layout();
                     }
                     ui.separator();
-                    // Phase 5: GPU acceleration toggle. Only Ordered
-                    // Dither currently has a GPU path (see
-                    // `dither_graph::gpu::GpuAccelerator` and
-                    // `crate::gpu::GpuContext`) -- every other node
-                    // always runs on the CPU regardless of this
-                    // setting. Disabled/unchecked automatically if no
-                    // GPU adapter was available at startup.
-                    ui.add_enabled_ui(self.gpu.is_some(), |ui| {
-                        ui.checkbox(&mut self.gpu_enabled, "GPU acceleration");
-                    });
+                    if ui
+                        .add_enabled(!self.undo_stack.is_empty() || self.history_dirty, egui::Button::new("Undo"))
+                        .on_hover_text("Cmd/Ctrl+Z")
+                        .clicked()
+                    {
+                        self.undo(ctx);
+                    }
+                    if ui
+                        .add_enabled(!self.redo_stack.is_empty(), egui::Button::new("Redo"))
+                        .on_hover_text("Cmd/Ctrl+Shift+Z or Cmd/Ctrl+Y")
+                        .clicked()
+                    {
+                        self.redo(ctx);
+                    }
+                    if ui.button("Duplicate").on_hover_text("Duplicate selected nodes (Cmd/Ctrl+D)").clicked() {
+                        self.duplicate_selected(ctx);
+                    }
+                    if ui.button("Delete").on_hover_text("Delete selected nodes (Delete/Backspace)").clicked() {
+                        self.delete_selected(ctx);
+                    }
+                    ui.separator();
+                    if ui
+                        .button("Group")
+                        .on_hover_text("Collapse the selected nodes into one Group node (Cmd/Ctrl+G)")
+                        .clicked()
+                    {
+                        self.group_selected(ctx);
+                    }
+                    if ui.button("Templates...").on_hover_text("Browse ready-made looks and your saved templates").clicked() {
+                        if self.templates.is_empty() {
+                            self.reload_templates();
+                        }
+                        self.templates_open = !self.templates_open;
+                    }
+                    let mut starter: Option<usize> = None;
+                    egui::ComboBox::from_id_salt("starter_graphs")
+                        .selected_text("Starters...")
+                        .show_ui(ui, |ui| {
+                            for (i, name) in STARTERS.iter().enumerate() {
+                                if ui.selectable_label(false, *name).clicked() {
+                                    starter = Some(i);
+                                }
+                            }
+                        });
+                    if let Some(i) = starter {
+                        self.load_starter(ctx, i);
+                    }
+                    ui.separator();
                 });
-                ui.label(
-                    egui::RichText::new(
-                        "Drag-to-pan: hold Ctrl (or Option/Alt) and left-drag on empty canvas -- \
-                         handled directly by this app rather than the library's own middle-mouse-\
-                         only pan, so it works on a trackpad. You may briefly see a selection-box \
-                         outline flash while dragging (a side effect of not being able to suppress \
-                         the library's own left-drag handling); nothing gets selected/moved by it. \
-                         Scroll-to-zoom works normally. \"Clean Up\" auto-arranges nodes left-to-\
-                         right by their connections. \"GPU acceleration\" (Phase 5, started) speeds \
-                         up Ordered Dither specifically when a GPU is available -- every other node \
-                         always runs on the CPU either way, and results are identical regardless of \
-                         this setting.",
-                    )
-                    .small()
-                    .weak(),
-                );
             });
         });
 
@@ -4517,66 +12317,117 @@ impl NodeEditorScreen {
         // before you commit to placing it, the same question the old
         // plain-text list answered with words instead of a look-alike.
         let mut to_add: Option<EditorNodeTemplate> = None;
+if self.show_library {
         egui::Panel::left("node_library")
             .min_size(230.0)
             .show_inside(ui, |ui| {
                 ui.heading("Node Library");
-                ui.label(
-                    egui::RichText::new("Drag a node onto the canvas, or click Add.")
-                        .small()
-                        .weak(),
-                );
+
+                // Search box: type to filter nodes by name or description
+                // across every category. This is the reliable way to find
+                // and add a node (double-click a result, or its Add
+                // button), independent of the canvas right-click finder.
+                // Fixed width (with room always reserved for the clear
+                // button) so the box can't push the panel wider every frame.
+                ui.horizontal(|ui| {
+                    ui.label("Search:");
+                    let w = (ui.available_width() - 26.0).max(60.0);
+                    ui.add_sized(
+                        [w, 20.0],
+                        egui::TextEdit::singleline(&mut self.library_search)
+                            .hint_text("Search nodes..."),
+                    );
+                    if ui
+                        .add_enabled(!self.library_search.is_empty(), egui::Button::new("x").small())
+                        .clicked()
+                    {
+                        self.library_search.clear();
+                    }
+                });
+                let search = self.library_search.trim().to_lowercase();
+                let searching = !search.is_empty();
+
+                // Category tabs (hidden while searching, since search spans
+                // all categories). "All" plus every non-empty category.
+                if !searching {
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.selectable_label(self.library_category.is_none(), "All").clicked() {
+                            self.library_category = None;
+                        }
+                        for category in NodeCategory::ALL {
+                            let has_members = EditorNodeTemplate::listed().any(|t| t.category() == category);
+                            if !has_members {
+                                continue;
+                            }
+                            let selected = self.library_category == Some(category);
+                            if ui.selectable_label(selected, category.label()).clicked() {
+                                self.library_category = Some(category);
+                            }
+                        }
+                    });
+                }
                 ui.separator();
 
+                // Build the list to show: search results (ranked by
+                // name-first), or the selected category (or all of them
+                // grouped under the "All" tab).
                 egui::ScrollArea::vertical().show(ui, |ui| {
-                    // Grouped into collapsible category sections rather
-                    // than one flat list -- see `NodeCategory`. Each
-                    // section is open by default so nothing is hidden on
-                    // first view; egui remembers per-header collapse state
-                    // by id across frames. Sources/Dither/Combine stay
-                    // near the top so the panel reads roughly as a
-                    // pipeline from input to output.
-                    for category in NodeCategory::ALL {
-                        let members: Vec<EditorNodeTemplate> = EditorNodeTemplate::ALL
-                            .into_iter()
-                            .filter(|t| t.category() == category)
-                            .collect();
-                        if members.is_empty() {
-                            continue;
-                        }
-                        egui::CollapsingHeader::new(
-                            egui::RichText::new(category.label()).strong(),
-                        )
-                        .id_salt(("node_library_category", category))
-                        .default_open(true)
-                        .show(ui, |ui| {
-                            for template in members {
-                                let (inputs, outputs) = template.ports();
-                                let item_id = egui::Id::new(("node_library_card", template));
-
-                                let drag_response = ui.dnd_drag_source(item_id, template, |ui| {
-                                    node_mockup_card(ui, template, inputs, outputs);
-                                });
-
-                                if ui.small_button("Add").clicked() {
-                                    to_add = Some(template);
-                                }
-
-                                // `dnd_drag_source` returns the payload
-                                // back out once the pointer is released
-                                // anywhere -- we only care whether it was
-                                // dropped over the canvas, which the drop
-                                // zone around `draw_graph_editor` below
-                                // checks; this just needs to exist so the
-                                // drag has somewhere to report to.
-                                let _ = drag_response;
-
-                                ui.add_space(6.0);
-                            }
+                    let render_card = |ui: &mut egui::Ui, template: EditorNodeTemplate, to_add: &mut Option<EditorNodeTemplate>| {
+                        let (inputs, outputs) = template.ports();
+                        let item_id = egui::Id::new(("node_library_card", template));
+                        let resp = ui.dnd_drag_source(item_id, template, |ui| {
+                            node_mockup_card(ui, template, inputs, outputs);
                         });
+                        // Double-clicking the card adds it too (quick path).
+                        if resp.response.double_clicked() {
+                            *to_add = Some(template);
+                        }
+                        if ui.small_button("Add").clicked() {
+                            *to_add = Some(template);
+                        }
+                        ui.add_space(6.0);
+                    };
+
+                    if searching {
+                        let mut hits: Vec<EditorNodeTemplate> = EditorNodeTemplate::listed()
+                            .filter(|t| {
+                                t.label().to_lowercase().contains(&search)
+                                    || t.description().to_lowercase().contains(&search)
+                            })
+                            .collect();
+                        // Name matches before description-only matches.
+                        hits.sort_by_key(|t| !t.label().to_lowercase().contains(&search));
+                        if hits.is_empty() {
+                            ui.label(egui::RichText::new("No matching nodes.").weak());
+                        }
+                        for template in hits {
+                            render_card(ui, template, &mut to_add);
+                        }
+                    } else {
+                        for category in NodeCategory::ALL {
+                            if let Some(sel) = self.library_category {
+                                if category != sel {
+                                    continue;
+                                }
+                            }
+                            let members: Vec<EditorNodeTemplate> = EditorNodeTemplate::listed()
+                                .filter(|t| t.category() == category)
+                                .collect();
+                            if members.is_empty() {
+                                continue;
+                            }
+                            // Show a section header only in the "All" view.
+                            if self.library_category.is_none() {
+                                ui.label(egui::RichText::new(category.label()).strong());
+                            }
+                            for template in members {
+                                render_card(ui, template, &mut to_add);
+                            }
+                        }
                     }
                 });
             });
+        }
 
         if let Some(template) = to_add {
             let pos = self.next_library_pos;
@@ -4590,21 +12441,199 @@ impl NodeEditorScreen {
         }
 
         let mut new_downscale = self.preview_downscale;
+        let mut linear_changed = false;
         let mut want_load_video = false;
+        let mut want_load_video_b = false;
         let mut want_render_video = false;
+        let mut want_bake_lut = false;
+        let mut want_load_soundtrack = false;
+        let mut want_plotter = false;
+        let mut paint_changed = false;
+        let mut want_render_anim = false;
+        let mut cancel_render = false;
+        let mut new_time: Option<f32> = None;
         let mut new_video_frame = self.video_frame;
+if self.show_preview_panel {
         egui::Panel::right("node_editor_preview")
             .min_size(260.0)
             .show_inside(ui, |ui| {
                 // Video panel (16d): load a clip, scrub to a frame to
                 // build the graph on, then render the whole thing.
                 ui.heading("Video");
+                let mut cancel_bg = false;
+                if let Some(bg) = &self.bg_render {
+                    use std::sync::atomic::Ordering;
+                    let (done, total) = (bg.progress.load(Ordering::Relaxed), bg.total.load(Ordering::Relaxed));
+                    let fps = done as f32 / bg.started.elapsed().as_secs_f32().max(0.1);
+                    let (frac, text) = if bg.finishing.load(Ordering::Relaxed) {
+                        (1.0, "Finishing the file...".to_owned())
+                    } else if total > 0 {
+                        let eta = (total.saturating_sub(done)) as f32 / fps.max(0.01);
+                        (done as f32 / total as f32, format!("Frame {done} / {total}  -  {fps:.1} fps  -  ~{eta:.0}s left"))
+                    } else {
+                        (0.0, "Starting render...".to_owned())
+                    };
+                    ui.add(egui::ProgressBar::new(frac).text(text).animate(true));
+                    ui.horizontal(|ui| {
+                        if ui.button("Cancel render").clicked() {
+                            cancel_bg = true;
+                        }
+                        ui.label(
+                            egui::RichText::new("Renders in the background -- keep editing or switch apps.")
+                                .small()
+                                .weak(),
+                        );
+                    });
+                }
+                if cancel_bg {
+                    if let Some(bg) = &self.bg_render {
+                        bg.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+                ui.horizontal(|ui| {
+                    ui.label("Render size");
+                    egui::ComboBox::from_id_salt("render_downscale")
+                        .selected_text(match self.render_downscale {
+                            1 => "Full",
+                            2 => "1/2",
+                            3 => "1/3",
+                            _ => "1/4",
+                        })
+                        .show_ui(ui, |ui| {
+                            for (v, l) in [(1u32, "Full"), (2, "1/2 (about 4x faster)"), (3, "1/3"), (4, "1/4")] {
+                                ui.selectable_value(&mut self.render_downscale, v, l);
+                            }
+                        })
+                        .response
+                        .on_hover_text("Render at a smaller size for speed. Line spacing, glow etc. scale with it, so the look stays the same.");
+                });
+                if let Some(job) = &self.render_job {
+                    let (frac, text) = if job.encoder.is_some() {
+                        (1.0, "Finishing the file...".to_owned())
+                    } else {
+                        (job.next as f32 / job.total.max(1) as f32, format!("Rendering frame {} / {}", job.next, job.total))
+                    };
+                    ui.add(egui::ProgressBar::new(frac).text(text).animate(job.encoder.is_some()));
+                    if job.encoder.is_none() && ui.button("Cancel render").clicked() {
+                        cancel_render = true;
+                    }
+                    ui.label(egui::RichText::new("Avoid editing the graph until the render finishes.").small().weak());
+                }
+                let mut cancel_load = false;
+                if let Some((job, b)) = &self.video_load {
+                    let done = job.progress.load(std::sync::atomic::Ordering::Relaxed);
+                    let text = if job.total > 0 {
+                        format!("Loading {}: frame {done} / {}", if *b { "video B" } else { "video" }, job.total)
+                    } else {
+                        format!("Loading {}: frame {done}", if *b { "video B" } else { "video" })
+                    };
+                    let bar = egui::ProgressBar::new(job.fraction()).text(text);
+                    ui.add(if job.total == 0 { bar.animate(true) } else { bar });
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("You can start building on the first frame while it loads.")
+                                .small()
+                                .weak(),
+                        );
+                        if ui.small_button("Cancel").clicked() {
+                            cancel_load = true;
+                        }
+                    });
+                }
+                if cancel_load {
+                    if let Some((mut job, _)) = self.video_load.take() {
+                        job.cancel();
+                    }
+                    self.video_load_preview_shown = false;
+                    self.status = "Video load cancelled.".to_owned();
+                }
+                ui.horizontal(|ui| {
+                    let label = if self.playing { "Pause" } else { "Play" };
+                    if ui
+                        .add_enabled(self.render_job.is_none(), egui::Button::new(label))
+                        .on_hover_text(
+                            "Play the video (or the still's animation) in the preview, advancing Feedback, \
+                             Datamosh, Time Displace and motion stats every frame. Shift+Space.",
+                        )
+                        .clicked()
+                    {
+                        self.toggle_play();
+                    }
+                    ui.checkbox(&mut self.play_loop, "Loop");
+                    if ui
+                        .checkbox(&mut self.play_cache_on, "Cache")
+                        .on_hover_text("Keep each played frame so later loops play back at full speed. Any edit clears it.")
+                        .changed()
+                        && !self.play_cache_on
+                    {
+                        self.play_cache.clear();
+                    }
+                    if self.play_cache_on && !self.play_cache.is_empty() {
+                        ui.label(egui::RichText::new(format!("{} cached", self.play_cache.len())).small().weak());
+                    }
+                });
+                ui.horizontal(|ui| {
+                    if self.prerender.is_none() {
+                        if ui
+                            .add_enabled(self.render_job.is_none(), egui::Button::new("Pre-render"))
+                            .on_hover_text("Render every frame now so playback runs at full speed (fills the Cache).")
+                            .clicked()
+                        {
+                            self.start_prerender();
+                        }
+                    } else if ui.button("Stop pre-render").clicked() {
+                        self.prerender = None;
+                    }
+                    if let Some((n, t)) = self.prerender {
+                        ui.add(egui::ProgressBar::new(n as f32 / t.max(1) as f32).text(format!("{n} / {t}")).desired_width(140.0));
+                    }
+                    let was = self.preview_paused;
+                    ui.checkbox(&mut self.preview_paused, "Pause preview")
+                        .on_hover_text("Stop updating the preview while you make several changes; it catches up when you untick this.");
+                    if was && !self.preview_paused {
+                        self.pending_reeval = true;
+                    }
+                    if self.playing {
+                        ui.label(egui::RichText::new(format!("{:.0} fps", self.play_fps)).small().weak());
+                    }
+                });
                 ui.horizontal(|ui| {
                     if ui.button("Load Video...").clicked() {
                         want_load_video = true;
                     }
-                    if self.video_session.is_some() && ui.button("Render Video...").clicked() {
+                    if self.video_session.is_some()
+                        && ui.add_enabled(self.render_job.is_none(), egui::Button::new("Render Video...")).clicked()
+                    {
                         want_render_video = true;
+                    }
+                });
+                ui.horizontal(|ui| {
+                    if ui.button("Load Video B...").clicked() {
+                        want_load_video_b = true;
+                    }
+                    if self.video_session_b.is_some() {
+                        ui.label(egui::RichText::new("Video B loaded").small().weak());
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Soundtrack:");
+                    let name = self
+                        .soundtrack
+                        .as_ref()
+                        .and_then(|(p, _)| p.file_name())
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "none".to_owned());
+                    ui.label(egui::RichText::new(name).small());
+                    if ui
+                        .small_button("Load...")
+                        .on_hover_text("One audio track for the whole project: exported with renders, and used by Audio Reactive / Beat Pulse nodes that have no file of their own.")
+                        .clicked()
+                    {
+                        want_load_soundtrack = true;
+                    }
+                    if self.soundtrack.is_some() && ui.small_button("x").clicked() {
+                        self.soundtrack = None;
+                        linear_changed = true;
                     }
                 });
                 if let Some(session) = &self.video_session {
@@ -4617,11 +12646,28 @@ impl NodeEditorScreen {
                     if n > 1 {
                         ui.add(egui::Slider::new(&mut new_video_frame, 0..=n - 1).text("working frame"));
                     }
+                    if let Some((a, b)) = self.video_range() {
+                        if a > 0 || b + 1 < n {
+                            ui.label(egui::RichText::new(format!("Trimmed to frames {a}-{b} (Video Frame In node)")).small().weak());
+                        }
+                    }
                     ui.label(
                         egui::RichText::new("Build the graph on this frame, then Render Video applies it to all frames.")
                             .small()
                             .weak(),
                     );
+                    ui.horizontal(|ui| {
+                        ui.label("Output fps");
+                        ui.add(
+                            egui::DragValue::new(&mut self.export_fps)
+                                .speed(0.5)
+                                .range(0.0..=240.0),
+                        )
+                        .on_hover_text("0 = keep the source's frame rate. Otherwise re-encode at this fps (same duration, frames dup/drop).");
+                        if self.export_fps <= 0.0 {
+                            ui.label(egui::RichText::new("(source)").small().weak());
+                        }
+                    });
                 } else {
                     ui.label(
                         egui::RichText::new("Load a video to apply this graph across every frame. Needs ffmpeg installed.")
@@ -4630,41 +12676,202 @@ impl NodeEditorScreen {
                     );
                 }
                 ui.separator();
+                ui.label(egui::RichText::new("Animate the current still").strong());
+                ui.horizontal(|ui| {
+                    ui.add(egui::DragValue::new(&mut self.anim_frames).range(2..=3000).prefix("frames "));
+                    ui.add(egui::DragValue::new(&mut self.anim_fps).range(1.0..=120.0).speed(0.5).prefix("fps "));
+                });
+                if self.video_session.is_none() {
+                    let mut t = self.current_time;
+                    if ui
+                        .add(egui::Slider::new(&mut t, 0.0..=1.0).text("time"))
+                        .on_hover_text("Scrub the timeline to preview Curves, Noise speed, Temporal Noise and Audio Reactive on a still.")
+                        .changed()
+                    {
+                        new_time = Some(t);
+                    }
+                }
+                if ui
+                    .add_enabled(self.render_job.is_none(), egui::Button::new("Render Animation..."))
+                    .on_hover_text(
+                        "Sweep the timeline 0 -> 1 over the frame count and save an MP4 (with the Audio \
+                         Reactive soundtrack, if set) or animated GIF.",
+                    )
+                    .clicked()
+                {
+                    want_render_anim = true;
+                }
+                ui.separator();
 
                 ui.heading("Preview");
                 // 16e: live-preview speed. Downscaling the source before
                 // the graph runs makes slider drags on big images far
                 // snappier; exports always run at full resolution.
                 ui.horizontal(|ui| {
-                    ui.label("Preview quality");
-                    let label = match new_downscale {
+                    ui.checkbox(&mut self.auto_preview, "Auto")
+                        .on_hover_text("Automatically pick preview quality to keep the live preview responsive (~30fps). Exports always use full resolution.");
+                    ui.add_enabled_ui(!self.auto_preview, |ui| {
+                        ui.label("quality");
+                        let label = match new_downscale {
+                            1 => "Full",
+                            2 => "Half",
+                            _ => "Quarter",
+                        };
+                        egui::ComboBox::from_id_salt("preview_quality")
+                            .selected_text(label)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut new_downscale, 1, "Full");
+                                ui.selectable_value(&mut new_downscale, 2, "Half");
+                                ui.selectable_value(&mut new_downscale, 4, "Quarter");
+                            });
+                    });
+                });
+                if self.last_eval_ms > 0.0 {
+                    let q = match self.preview_downscale {
                         1 => "Full",
                         2 => "Half",
                         _ => "Quarter",
                     };
-                    egui::ComboBox::from_id_salt("preview_quality")
-                        .selected_text(label)
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut new_downscale, 1, "Full");
-                            ui.selectable_value(&mut new_downscale, 2, "Half");
-                            ui.selectable_value(&mut new_downscale, 4, "Quarter");
-                        });
-                });
-                if new_downscale > 1 {
+                    ui.label(
+                        egui::RichText::new(format!("{:.0} ms/eval · {q}", self.last_eval_ms))
+                            .small()
+                            .weak(),
+                    );
+                }
+                if ui
+                    .checkbox(&mut self.linear_dither, "Linear-light dithering")
+                    .on_hover_text(
+                        "Gamma-correct dithering: black/white dither nodes work in linear light, so \
+                         dithered midtones read at the right brightness (plain sRGB dithering looks \
+                         too bright). Affects Error Diffusion, Ordered, Random, Riemersma, Modulated \
+                         Diffuse and Halftone.",
+                    )
+                    .changed()
+                {
+                    linear_changed = true;
+                }
+                if new_downscale > 1 && !self.auto_preview {
                     ui.label(
                         egui::RichText::new("Preview only -- exports use full resolution.")
                             .small()
                             .weak(),
                     );
                 }
-                if let Some(tex) = &self.result_texture {
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(self.last_result.is_some(), egui::Button::new("Bake LUT..."))
+                        .on_hover_text(
+                            "Save the active output's color transform as a .cube LUT (33-point) for use in \
+                             other apps or the Apply LUT node. Captures per-pixel color nodes (curves, \
+                             grading, ramps, palettes); spatial effects like dithering or blur don't \
+                             translate to a LUT.",
+                        )
+                        .clicked()
+                    {
+                        want_bake_lut = true;
+                    }
+                    if ui
+                        .add_enabled(self.last_result.is_some(), egui::Button::new("Plotter SVG..."))
+                        .on_hover_text("Export the result as pen-plotter / laser lines: one stroke per run of dark pixels on each row.")
+                        .clicked()
+                    {
+                        want_plotter = true;
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Compare:");
+                    let label = self
+                        .compare_output
+                        .and_then(|id| self.state.graph.nodes.get(id))
+                        .map(|n| n.user_data.template.label())
+                        .unwrap_or("off");
+                    ui.label(egui::RichText::new(label).strong());
+                    if ui
+                        .button("Use selected")
+                        .on_hover_text("Show the selected node on the far side of a wipe line (Shift+P).")
+                        .clicked()
+                        && self.set_compare_from_selection()
+                    {
+                        linear_changed = true;
+                    }
+                    if self.compare_output.is_some() && ui.small_button("x").clicked() {
+                        self.compare_output = None;
+                        linear_changed = true;
+                    }
+                });
+                if self.compare_output.is_some() {
+                    ui.horizontal(|ui| {
+                        linear_changed |= ui.add(egui::Slider::new(&mut self.compare_wipe, 0.0..=1.0).text("wipe")).changed();
+                        linear_changed |= ui.checkbox(&mut self.compare_vertical, "left/right").changed();
+                    });
+                }
+                egui::CollapsingHeader::new("Scopes")
+                    .id_salt("node_editor_scopes")
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        let stale = self.scope_cache.as_ref().map(|c| c.generation) != Some(self.result_generation);
+                        if stale {
+                            if let Some(buf) = self.last_result.as_deref() {
+                                let cache = compute_scopes(ctx, buf, self.result_generation);
+                                self.scope_cache = Some(cache);
+                            }
+                        }
+                        let Some(cache) = self.scope_cache.as_ref() else {
+                            ui.label(egui::RichText::new("No output yet.").small().weak());
+                            return;
+                        };
+                        // Histogram: luma (white) + R/G/B.
+                        let width = ui.available_width().clamp(120.0, 320.0);
+                        let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 80.0), egui::Sense::hover());
+                        let painter = ui.painter_at(rect);
+                        painter.rect_filled(rect, egui::CornerRadius::same(2), egui::Color32::from_gray(18));
+                        let colors = [
+                            egui::Color32::from_rgb(235, 80, 80),
+                            egui::Color32::from_rgb(80, 210, 100),
+                            egui::Color32::from_rgb(90, 140, 255),
+                            egui::Color32::from_gray(225),
+                        ];
+                        for ch in [3usize, 0, 1, 2] {
+                            let pts: Vec<egui::Pos2> = (0..256)
+                                .map(|i| {
+                                    let v = (cache.hist[i][ch] as f32 / cache.hist_max as f32).min(1.0);
+                                    egui::pos2(rect.left() + i as f32 / 255.0 * rect.width(), rect.bottom() - v * (rect.height() - 2.0))
+                                })
+                                .collect();
+                            painter.add(egui::Shape::line(pts, egui::Stroke::new(1.0_f32, colors[ch])));
+                        }
+                        ui.label(egui::RichText::new("Histogram (R, G, B, luma)").small().weak());
+                        // Waveform: luma by horizontal position.
+                        ui.image((cache.waveform.id(), egui::vec2(width, 100.0)));
+                        ui.label(egui::RichText::new("Waveform (luma across the frame, left to right)").small().weak());
+                    });
+                if let Some(tex) = self.result_texture.clone() {
                     let available = ui.available_size();
                     let size = fit_within(tex.size_vec2(), available);
-                    ui.image((tex.id(), size));
+                    let resp = ui.add(egui::Image::new((tex.id(), size)).sense(egui::Sense::click_and_drag()));
+                    if self.paint_on_preview(&resp, resp.rect) {
+                        paint_changed = true;
+                    }
                 } else {
-                    ui.label("No active output yet.");
+                    ui.label("No preview.");
+                    ui.label(
+                        egui::RichText::new(&self.status)
+                            .small()
+                            .color(egui::Color32::from_rgb(255, 170, 120)),
+                    );
+                    ui.label(
+                        egui::RichText::new(
+                            "Check that an Image Output / Video Frame Out node is wired, and that the source has a picture or video loaded.",
+                        )
+                        .small()
+                        .weak(),
+                    );
                 }
             });
+        }
+        if linear_changed {
+            self.reevaluate(ctx);
+        }
         if new_downscale != self.preview_downscale {
             self.preview_downscale = new_downscale;
             self.reevaluate(ctx);
@@ -4681,21 +12888,151 @@ impl NodeEditorScreen {
                 self.load_video(ctx, path);
             }
         }
+        if want_load_video_b {
+            if let Some(path) = rfd::FileDialog::new()
+                .add_filter("Video", &["mp4", "mov", "mkv", "avi", "webm", "m4v"])
+                .pick_file()
+            {
+                self.status = "Extracting second video's frames...".to_owned();
+                self.load_video_b(ctx, path);
+            }
+        }
+        if cancel_render {
+            if let Some(job) = self.render_job.as_mut() {
+                job.cancel = true;
+            }
+        }
+        if want_bake_lut {
+            self.bake_lut(ctx);
+        }
+        if paint_changed {
+            self.reevaluate(ctx);
+        }
+        if want_plotter {
+            self.export_plotter_svg();
+        }
+        if want_load_soundtrack {
+            if let Some(path) = rfd::FileDialog::new()
+                .add_filter("Audio or video", &["mp3", "wav", "flac", "ogg", "m4a", "aac", "aiff", "aif", "mp4", "mov", "mkv", "webm"])
+                .pick_file()
+            {
+                match load_audio_envelope(&path, true) {
+                    Ok(env) => {
+                        self.status = format!("Soundtrack: {:.1}s from {}", env.duration, path.display());
+                        self.soundtrack = Some((path, env));
+                        self.history_dirty = true;
+                        self.reevaluate(ctx);
+                    }
+                    Err(e) => self.status = format!("Couldn't load audio: {e}"),
+                }
+            }
+        }
+        if let Some(t) = new_time {
+            self.current_time = t;
+            self.reevaluate(ctx);
+        }
+        if want_render_anim {
+            if let Some(path) = rfd::FileDialog::new()
+                .set_file_name("animation.mp4")
+                .add_filter("MP4 video", &["mp4"])
+                .add_filter("ProRes 4444 with alpha", &["mov"])
+                .add_filter("Animated GIF", &["gif"])
+                .add_filter("PNG sequence", &["png"])
+                .save_file()
+            {
+                match self.start_background_render(true, path) {
+                    Ok(()) => self.status = "Rendering animation...".to_owned(),
+                    Err(e) => self.status = format!("Animation render failed: {e}"),
+                }
+            }
+        }
         if want_render_video {
             if let Some(path) = rfd::FileDialog::new()
                 .add_filter("MP4", &["mp4"])
+                .add_filter("ProRes 4444 with alpha", &["mov"])
+                .add_filter("Animated GIF (optimised palette)", &["gif"])
+                .add_filter("PNG sequence", &["png"])
                 .set_file_name("dithered.mp4")
                 .save_file()
             {
-                self.status = "Rendering video (this can take a while)...".to_owned();
-                match self.render_video(ctx, &path) {
-                    Ok(n) => self.status = format!("Rendered {n} frames to {}", path.display()),
+                match self.start_background_render(false, path) {
+                    Ok(()) => self.status = "Rendering video...".to_owned(),
                     Err(e) => self.status = format!("Video render failed: {e}"),
                 }
             }
         }
 
+        // Timeline strip (frames, keyframes of every animated setting,
+        // soundtrack waveform, playhead) -- click or drag to scrub.
+        let mut scrub_to: Option<f32> = None;
+        egui::Panel::bottom("node_editor_timeline").show_inside(ui, |ui| {
+            let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 46.0), egui::Sense::click_and_drag());
+            let painter = ui.painter_at(rect);
+            painter.rect_filled(rect, egui::CornerRadius::same(3), ui.visuals().extreme_bg_color);
+            if let Some((_, env)) = &self.soundtrack {
+                let data = env.band(dither_core::dither::audio::AudioBand::Level);
+                if !data.is_empty() {
+                    let cols = rect.width().max(1.0) as usize;
+                    for c in 0..cols {
+                        let i = c * data.len() / cols;
+                        let v = data[i].clamp(0.0, 1.0) * rect.height() * 0.45;
+                        let x = rect.left() + c as f32;
+                        painter.line_segment(
+                            [egui::pos2(x, rect.center().y - v), egui::pos2(x, rect.center().y + v)],
+                            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(70, 110, 90)),
+                        );
+                    }
+                }
+            }
+            // Frame ticks.
+            let frames = self.video_session.as_ref().map(|v| v.frames.len()).unwrap_or(self.anim_frames as usize).max(2);
+            let step = ((frames as f32 / (rect.width() / 8.0)).ceil() as usize).max(1);
+            for f in (0..frames).step_by(step) {
+                let x = rect.left() + f as f32 / (frames - 1) as f32 * rect.width();
+                painter.line_segment([egui::pos2(x, rect.bottom() - 5.0), egui::pos2(x, rect.bottom())], egui::Stroke::new(1.0_f32, egui::Color32::from_gray(90)));
+            }
+            // Keyframes of every animated setting.
+            for (_, n) in self.state.graph.nodes.iter() {
+                for d in &n.user_data.drivers {
+                    for (t, _) in &d.keys {
+                        let x = rect.left() + t.clamp(0.0, 1.0) * rect.width();
+                        painter.circle_filled(egui::pos2(x, rect.top() + 8.0), 3.5, egui::Color32::from_rgb(255, 200, 80));
+                    }
+                }
+            }
+            let px = rect.left() + self.current_time.clamp(0.0, 1.0) * rect.width();
+            painter.line_segment([egui::pos2(px, rect.top()), egui::pos2(px, rect.bottom())], egui::Stroke::new(2.0_f32, ui.visuals().selection.stroke.color));
+            if (resp.clicked() || resp.dragged()) && self.render_job.is_none() {
+                if let Some(pos) = resp.interact_pointer_pos() {
+                    scrub_to = Some(((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0));
+                }
+            }
+            let label = match &self.video_session {
+                Some(v) => format!("frame {} / {}", self.video_frame + 1, v.frames.len()),
+                None => format!("time {:.0}%  ({} frames)", self.current_time * 100.0, self.anim_frames),
+            };
+            ui.label(egui::RichText::new(label).small().weak());
+        });
+        if let Some(t) = scrub_to {
+            match self.video_session.as_ref().map(|v| v.frames.len()) {
+                Some(n) if n > 1 => {
+                    let idx = (t * (n - 1) as f32).round() as usize;
+                    if idx != self.video_frame {
+                        self.set_working_frame(ctx, idx);
+                    }
+                }
+                _ => {
+                    self.current_time = t;
+                    self.reevaluate(ctx);
+                }
+            }
+        }
+
         egui::CentralPanel::default().show_inside(ui, |ui| {
+            if self.simple_mode {
+                self.simple_mode_ui(ctx, ui);
+                return;
+            }
             // Wrapping the canvas in a drop zone is what makes the Node
             // Library's cards droppable, on top of their existing
             // click-to-add "Add" button -- dropping a card here adds
@@ -4708,11 +13045,59 @@ impl NodeEditorScreen {
             // the same graph-space coordinates the library uses for node
             // positions.
             let editor_rect = ui.max_rect();
+            self.last_editor_rect = editor_rect;
+            self.user_state.selected = self.state.selected_nodes.iter().copied().collect();
+            self.user_state.time = self.current_time;
+            self.user_state.theme = self.theme;
+            self.user_state.node_thumbs = self.node_thumb_tex.iter().map(|(k, t)| (*k, (t.id(), t.size_vec2()))).collect();
+            self.user_state.node_info = self.node_info.clone();
+            self.user_state.video_name = self
+                .video_input_path
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+                .or_else(|| self.video_error.as_ref().map(|e| format!("Couldn't load: {e}")));
+            if let Some((job, false)) = &self.video_load {
+                self.user_state.video_name = Some(format!("Loading... {:.0}%", job.fraction() * 100.0));
+            }
+            self.user_state.ctrl_info = self.control.info.clone();
+            self.user_state.live_devices = self.live_devices.clone();
+            self.user_state.live_status = self
+                .live
+                .iter()
+                .map(|(k, c)| {
+                    let st = match (c.error(), c.generation()) {
+                        (Some(e), _) => (true, e),
+                        (None, 0) => (false, "Starting capture...".to_owned()),
+                        (None, n) => (false, format!("Live ({n} frames)")),
+                    };
+                    (k.clone(), st)
+                })
+                .collect();
+            self.user_state.ctrl_values = self
+                .state
+                .graph
+                .nodes
+                .iter()
+                .filter(|(_, n)| n.user_data.template == EditorNodeTemplate::Controller)
+                .map(|(_, n)| (n.user_data.ctrl_key.clone(), self.control.value(&n.user_data.ctrl_key)))
+                .collect();
+            self.user_state.mod_sources = self
+                .state
+                .graph
+                .nodes
+                .iter()
+                .filter(|(_, n)| n.user_data.template.ports().1.first() == Some(&"modulation"))
+                .map(|(_, n)| (n.user_data.uid, format!("{} #{}", n.user_data.template.label(), n.user_data.uid % 1000)))
+                .collect();
             let (inner, dropped_template) = ui.dnd_drop_zone::<EditorNodeTemplate, _>(egui::Frame::default(), |ui| {
                 self.state
                     .draw_graph_editor(ui, AllEditorNodeTemplates, &mut self.user_state, Vec::new())
             });
             let graph_response = inner.inner;
+            if self.show_minimap {
+                self.draw_minimap(ui, editor_rect);
+            }
 
             // Ctrl/Option-drag pan, handled directly rather than through
             // the library's own interaction system (which only starts a
@@ -4765,6 +13150,69 @@ impl NodeEditorScreen {
                 self.status = format!("Added \"{}\" to the canvas (dropped).", template.label());
             }
 
+            // Right-click anywhere on the canvas opens a searchable
+            // "add node" popup that drops the chosen node right where you
+            // clicked. This is our own menu (reliable), not the built-in
+            // node-graph finder.
+            if ctx.input(|i| i.pointer.secondary_clicked()) {
+                if let Some(p) = ctx.input(|i| i.pointer.interact_pos()) {
+                    if editor_rect.contains(p) {
+                        let graph_pos = p - self.state.pan_zoom.pan - editor_rect.min.to_vec2();
+                        self.add_menu = Some((p, graph_pos));
+                        self.add_menu_search.clear();
+                    }
+                }
+            }
+            if let Some((screen_pos, graph_pos)) = self.add_menu {
+                let mut chosen: Option<EditorNodeTemplate> = None;
+                let mut keep_open = true;
+                let area = egui::Area::new(egui::Id::new("add_node_menu"))
+                    .fixed_pos(screen_pos)
+                    .order(egui::Order::Foreground)
+                    .show(ctx, |ui| {
+                        egui::Frame::popup(ui.style()).show(ui, |ui| {
+                            ui.set_min_width(220.0);
+                            let te = ui.add(
+                                egui::TextEdit::singleline(&mut self.add_menu_search)
+                                    .hint_text("Add node...")
+                                    .desired_width(205.0),
+                            );
+                            te.request_focus();
+                            let s = self.add_menu_search.trim().to_lowercase();
+                            egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                                for t in EditorNodeTemplate::listed() {
+                                    if !s.is_empty()
+                                        && !t.label().to_lowercase().contains(&s)
+                                        && !t.description().to_lowercase().contains(&s)
+                                    {
+                                        continue;
+                                    }
+                                    if ui.selectable_label(false, t.label()).clicked() {
+                                        chosen = Some(t);
+                                    }
+                                }
+                            });
+                        });
+                    });
+                if let Some(t) = chosen {
+                    self.add_node_from_template(t, graph_pos);
+                    self.status = format!("Added \"{}\" to the canvas.", t.label());
+                    keep_open = false;
+                }
+                let pointer = ctx.input(|i| i.pointer.interact_pos());
+                let clicked_outside = ctx.input(|i| i.pointer.any_click())
+                    && pointer.map(|p| !area.response.rect.contains(p)).unwrap_or(false);
+                if clicked_outside || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    keep_open = false;
+                }
+                if !keep_open {
+                    self.add_menu = None;
+                }
+            }
+
+            if !graph_response.node_responses.is_empty() {
+                self.history_dirty = true;
+            }
             for response in &graph_response.node_responses {
                 match response {
                     ene::NodeResponse::User(EditorResponse::LoadImage(node_id)) => {
@@ -5091,6 +13539,278 @@ impl NodeEditorScreen {
                         }
                         should_reevaluate = true;
                     }
+                    ene::NodeResponse::User(EditorResponse::SetCurve(node_id, points, commit)) => {
+                        if let Some(node) = self.state.graph.nodes.get_mut(*node_id) {
+                            node.user_data.curve_points = points.clone();
+                        }
+                        if *commit {
+                            should_reevaluate = true;
+                        }
+                    }
+                    ene::NodeResponse::User(EditorResponse::SetContourLines(node_id, bands, thickness, invert)) => {
+                        if let Some(node) = self.state.graph.nodes.get_mut(*node_id) {
+                            node.user_data.contour_bands = *bands;
+                            node.user_data.contour_thickness = *thickness;
+                            node.user_data.contour_invert = *invert;
+                        }
+                        should_reevaluate = true;
+                    }
+                    ene::NodeResponse::User(EditorResponse::SetHalftone(node_id, cell, angle, shape, invert)) => {
+                        if let Some(node) = self.state.graph.nodes.get_mut(*node_id) {
+                            node.user_data.halftone_cell = *cell;
+                            node.user_data.halftone_angle = *angle;
+                            node.user_data.halftone_shape = *shape;
+                            node.user_data.halftone_invert = *invert;
+                        }
+                        should_reevaluate = true;
+                    }
+                    ene::NodeResponse::User(EditorResponse::SetToneCurve(node_id, points, commit)) => {
+                        if let Some(node) = self.state.graph.nodes.get_mut(*node_id) {
+                            node.user_data.tone_curve_points = points.clone();
+                        }
+                        if *commit {
+                            should_reevaluate = true;
+                        }
+                    }
+                    ene::NodeResponse::User(EditorResponse::SetToneChannel(node_id, channel)) => {
+                        if let Some(node) = self.state.graph.nodes.get_mut(*node_id) {
+                            node.user_data.tone_channel = *channel;
+                        }
+                        should_reevaluate = true;
+                    }
+                    ene::NodeResponse::User(EditorResponse::SetPolar(node_id, to_polar, cx, cy)) => {
+                        if let Some(node) = self.state.graph.nodes.get_mut(*node_id) {
+                            node.user_data.polar_to_polar = *to_polar;
+                            node.user_data.warp_cx = *cx;
+                            node.user_data.warp_cy = *cy;
+                        }
+                        should_reevaluate = true;
+                    }
+                    ene::NodeResponse::User(EditorResponse::SetKaleidoscope(node_id, seg, angle, cx, cy)) => {
+                        if let Some(node) = self.state.graph.nodes.get_mut(*node_id) {
+                            node.user_data.kaleido_segments = *seg;
+                            node.user_data.kaleido_angle = *angle;
+                            node.user_data.warp_cx = *cx;
+                            node.user_data.warp_cy = *cy;
+                        }
+                        should_reevaluate = true;
+                    }
+                    ene::NodeResponse::User(EditorResponse::SetTwirl(node_id, strength, radius, cx, cy)) => {
+                        if let Some(node) = self.state.graph.nodes.get_mut(*node_id) {
+                            node.user_data.twirl_strength = *strength;
+                            node.user_data.twirl_radius = *radius;
+                            node.user_data.warp_cx = *cx;
+                            node.user_data.warp_cy = *cy;
+                        }
+                        should_reevaluate = true;
+                    }
+                    ene::NodeResponse::User(EditorResponse::SetTemporalNoise(node_id, w, h, scale, seed, speed)) => {
+                        if let Some(node) = self.state.graph.nodes.get_mut(*node_id) {
+                            node.user_data.gen_width = *w;
+                            node.user_data.gen_height = *h;
+                            node.user_data.temporal_scale = *scale;
+                            node.user_data.temporal_seed = *seed;
+                            node.user_data.temporal_speed = *speed;
+                        }
+                        should_reevaluate = true;
+                    }
+                    ene::NodeResponse::User(EditorResponse::SetFeedback(node_id, decay, mode)) => {
+                        if let Some(node) = self.state.graph.nodes.get_mut(*node_id) {
+                            node.user_data.feedback_decay = *decay;
+                            node.user_data.feedback_mode = *mode;
+                        }
+                        should_reevaluate = true;
+                    }
+                    ene::NodeResponse::User(EditorResponse::ResetFeedback(node_id)) => {
+                        if let Some(node) = self.state.graph.nodes.get_mut(*node_id) {
+                            node.user_data.feedback_prev = None;
+                        }
+                        should_reevaluate = true;
+                    }
+                    ene::NodeResponse::User(EditorResponse::SetNoise(node_id, w, h, kind, scale, octaves, seed, speed)) => {
+                        if let Some(node) = self.state.graph.nodes.get_mut(*node_id) {
+                            node.user_data.gen_width = *w;
+                            node.user_data.gen_height = *h;
+                            node.user_data.noise_kind = *kind;
+                            node.user_data.noise_scale = *scale;
+                            node.user_data.noise_octaves = *octaves;
+                            node.user_data.noise_gen_seed = *seed;
+                            node.user_data.noise_speed = *speed;
+                        }
+                        should_reevaluate = true;
+                    }
+                    ene::NodeResponse::User(EditorResponse::SetRampStops(node_id, stops, commit)) => {
+                        if let Some(node) = self.state.graph.nodes.get_mut(*node_id) {
+                            node.user_data.ramp_stops = stops.clone();
+                        }
+                        if *commit {
+                            should_reevaluate = true;
+                        }
+                    }
+                    ene::NodeResponse::User(EditorResponse::LoadLut(node_id)) => {
+                        if let Some(path) = rfd::FileDialog::new()
+                            .add_filter("LUT (.cube or Hald CLUT image)", &["cube", "png", "tif", "tiff"])
+                            .pick_file()
+                        {
+                            match load_lut_file(&path, true) {
+                                Ok(table) => {
+                                    let desc = format!("{} LUT, size {}", if table.is_3d { "3D" } else { "1D" }, table.size);
+                                    if let Some(node) = self.state.graph.nodes.get_mut(*node_id) {
+                                        node.user_data.lut = Some(table);
+                                        node.user_data.lut_path = Some(path.clone());
+                                    }
+                                    self.status = format!("Loaded {desc} from {}", path.display());
+                                    should_reevaluate = true;
+                                }
+                                Err(e) => self.status = format!("Couldn't load LUT: {e}"),
+                            }
+                        }
+                    }
+                    ene::NodeResponse::User(EditorResponse::LoadAudio(node_id)) => {
+                        if let Some(path) = rfd::FileDialog::new()
+                            .add_filter("Audio or video", &["mp3", "wav", "flac", "ogg", "m4a", "aac", "aiff", "aif", "mp4", "mov", "mkv", "webm"])
+                            .pick_file()
+                        {
+                            match load_audio_envelope(&path, true) {
+                                Ok(env) => {
+                                    let secs = env.duration;
+                                    if let Some(node) = self.state.graph.nodes.get_mut(*node_id) {
+                                        node.user_data.audio_env = Some(env);
+                                        node.user_data.audio_path = Some(path.clone());
+                                    }
+                                    self.status = format!("Analyzed {secs:.1}s of audio from {}", path.display());
+                                    should_reevaluate = true;
+                                }
+                                Err(e) => self.status = format!("Couldn't load audio: {e}"),
+                            }
+                        }
+                    }
+                    ene::NodeResponse::User(EditorResponse::SetAudio(node_id, band, gain, smooth, floor, for_export)) => {
+                        if let Some(node) = self.state.graph.nodes.get_mut(*node_id) {
+                            node.user_data.audio_band = *band;
+                            node.user_data.audio_gain = *gain;
+                            node.user_data.audio_smooth = *smooth;
+                            node.user_data.audio_floor = *floor;
+                            node.user_data.audio_for_export = *for_export;
+                        }
+                        should_reevaluate = true;
+                    }
+                    ene::NodeResponse::User(EditorResponse::SetLutMix(node_id, mix)) => {
+                        if let Some(node) = self.state.graph.nodes.get_mut(*node_id) {
+                            node.user_data.lut_mix = *mix;
+                        }
+                        should_reevaluate = true;
+                    }
+                    ene::NodeResponse::User(EditorResponse::SetChromaticAberration(node_id, amount)) => {
+                        if let Some(node) = self.state.graph.nodes.get_mut(*node_id) {
+                            node.user_data.chroma_amount = *amount;
+                        }
+                        should_reevaluate = true;
+                    }
+                    ene::NodeResponse::User(EditorResponse::SetBloom(node_id, threshold, radius, intensity)) => {
+                        if let Some(node) = self.state.graph.nodes.get_mut(*node_id) {
+                            node.user_data.bloom_threshold = *threshold;
+                            node.user_data.blur_radius = *radius;
+                            node.user_data.bloom_intensity = *intensity;
+                        }
+                        should_reevaluate = true;
+                    }
+                    ene::NodeResponse::User(EditorResponse::SetExtractChannel(node_id, kind)) => {
+                        if let Some(node) = self.state.graph.nodes.get_mut(*node_id) {
+                            node.user_data.channel_kind = *kind;
+                        }
+                        should_reevaluate = true;
+                    }
+                    ene::NodeResponse::User(EditorResponse::SetCombineChannels(node_id, mode)) => {
+                        if let Some(node) = self.state.graph.nodes.get_mut(*node_id) {
+                            node.user_data.join_mode = *mode;
+                        }
+                        should_reevaluate = true;
+                    }
+                    ene::NodeResponse::User(EditorResponse::SetBuiltinPalette(node_id, preset)) => {
+                        if let Some(node) = self.state.graph.nodes.get_mut(*node_id) {
+                            node.user_data.palette_preset = *preset;
+                        }
+                        should_reevaluate = true;
+                    }
+                    ene::NodeResponse::User(EditorResponse::SetCmykHalftone(node_id, cell)) => {
+                        if let Some(node) = self.state.graph.nodes.get_mut(*node_id) {
+                            node.user_data.cmyk_cell = *cell;
+                        }
+                        should_reevaluate = true;
+                    }
+                    ene::NodeResponse::User(EditorResponse::SetErrorSerpentine(node_id, s)) => {
+                        if let Some(node) = self.state.graph.nodes.get_mut(*node_id) {
+                            node.user_data.error_serpentine = *s;
+                        }
+                        should_reevaluate = true;
+                    }
+                    ene::NodeResponse::User(EditorResponse::SetFlowField(node_id, spacing, length, invert)) => {
+                        if let Some(node) = self.state.graph.nodes.get_mut(*node_id) {
+                            node.user_data.flow_spacing = *spacing;
+                            node.user_data.flow_length = *length;
+                            node.user_data.flow_invert = *invert;
+                        }
+                        should_reevaluate = true;
+                    }
+                    ene::NodeResponse::User(EditorResponse::SetAsciiDither(node_id, cell, invert)) => {
+                        if let Some(node) = self.state.graph.nodes.get_mut(*node_id) {
+                            node.user_data.ascii_cell = *cell;
+                            node.user_data.ascii_invert = *invert;
+                        }
+                        should_reevaluate = true;
+                    }
+                    ene::NodeResponse::User(EditorResponse::SetJpegGlitch(node_id, quality, shift, corruption, seed)) => {
+                        if let Some(node) = self.state.graph.nodes.get_mut(*node_id) {
+                            node.user_data.jpeg_quality = *quality;
+                            node.user_data.jpeg_block_shift = *shift;
+                            node.user_data.jpeg_corruption = *corruption;
+                            node.user_data.jpeg_seed = *seed;
+                        }
+                        should_reevaluate = true;
+                    }
+                    ene::NodeResponse::User(EditorResponse::SetLineContour(node_id, spacing, thickness, amount, vertical, invert, dot)) => {
+                        if let Some(node) = self.state.graph.nodes.get_mut(*node_id) {
+                            node.user_data.line_spacing = *spacing;
+                            node.user_data.line_thickness = *thickness;
+                            node.user_data.line_amount = *amount;
+                            node.user_data.line_vertical = *vertical;
+                            node.user_data.line_invert = *invert;
+                            node.user_data.line_dot_spacing = *dot;
+                        }
+                        should_reevaluate = true;
+                    }
+                    ene::NodeResponse::User(EditorResponse::SetLineNoise(node_id, nv, nseed)) => {
+                        if let Some(node) = self.state.graph.nodes.get_mut(*node_id) {
+                            let d = &mut node.user_data;
+                            d.line_noise_amount = nv[0];
+                            d.line_noise_length = nv[1];
+                            d.line_noise_speed = nv[2];
+                            d.line_noise_spike = nv[3];
+                            d.line_noise_seed = *nseed;
+                        }
+                        should_reevaluate = true;
+                    }
+                    ene::NodeResponse::User(EditorResponse::SetEffectMask(node_id, inv, feather, amount)) => {
+                        if let Some(node) = self.state.graph.nodes.get_mut(*node_id) {
+                            node.user_data.effect_mask_invert = *inv;
+                            node.user_data.effect_mask_feather = *feather;
+                            node.user_data.effect_mask_amount = *amount;
+                        }
+                        should_reevaluate = true;
+                    }
+                    ene::NodeResponse::User(EditorResponse::SetBypass(node_id, bypassed)) => {
+                        if let Some(node) = self.state.graph.nodes.get_mut(*node_id) {
+                            node.user_data.bypassed = *bypassed;
+                        }
+                        should_reevaluate = true;
+                    }
+                    ene::NodeResponse::User(EditorResponse::SetSwitch(node_id, use_b)) => {
+                        if let Some(node) = self.state.graph.nodes.get_mut(*node_id) {
+                            node.user_data.switch_use_b = *use_b;
+                        }
+                        should_reevaluate = true;
+                    }
                     ene::NodeResponse::User(EditorResponse::SetPerspectiveSkew(node_id, skew)) => {
                         if let Some(node) = self.state.graph.nodes.get_mut(*node_id) {
                             node.user_data.perspective_skew = *skew;
@@ -5145,6 +13865,327 @@ impl NodeEditorScreen {
                     ene::NodeResponse::User(EditorResponse::SetThresholdHard(node_id, threshold)) => {
                         if let Some(node) = self.state.graph.nodes.get_mut(*node_id) {
                             node.user_data.threshold_value = *threshold;
+                        }
+                        should_reevaluate = true;
+                    }
+                    ene::NodeResponse::User(EditorResponse::SetMosh(node_id, st)) => {
+                        if let Some(node) = self.state.graph.nodes.get_mut(*node_id) {
+                            let d = &mut node.user_data;
+                            d.mosh_block = st.block;
+                            d.mosh_search = st.search;
+                            d.mosh_amplify = st.amplify;
+                            d.mosh_residual = st.residual;
+                            d.mosh_heal = st.heal;
+                            d.mosh_start = st.start;
+                            d.mosh_refresh = st.refresh;
+                        }
+                        should_reevaluate = true;
+                    }
+                    ene::NodeResponse::User(EditorResponse::ResetMosh(node_id)) => {
+                        if let Some(node) = self.state.graph.nodes.get_mut(*node_id) {
+                            node.user_data.mosh_prev = None;
+                            node.user_data.mosh_held = None;
+                            node.user_data.mosh_pair = None;
+                        }
+                        should_reevaluate = true;
+                    }
+                    ene::NodeResponse::User(EditorResponse::SetMoshStartHere(node_id)) => {
+                        let frame = self.timeline_frame();
+                        if let Some(node) = self.state.graph.nodes.get_mut(*node_id) {
+                            node.user_data.mosh_start = frame;
+                            node.user_data.mosh_prev = None;
+                            node.user_data.mosh_held = None;
+                            node.user_data.mosh_pair = None;
+                        }
+                        self.status = format!("Datamosh starts at frame {frame}.");
+                        should_reevaluate = true;
+                    }
+                    ene::NodeResponse::User(EditorResponse::SetModMix(node_id, mode, amount, invert)) => {
+                        if let Some(node) = self.state.graph.nodes.get_mut(*node_id) {
+                            node.user_data.modmix_mode = *mode;
+                            node.user_data.modmix_amount = *amount;
+                            node.user_data.modmix_invert = *invert;
+                        }
+                        should_reevaluate = true;
+                    }
+                    ene::NodeResponse::User(EditorResponse::SetSignalMod(node_id, op, depth, freq, angle)) => {
+                        if let Some(node) = self.state.graph.nodes.get_mut(*node_id) {
+                            node.user_data.sig_op = *op;
+                            node.user_data.sig_depth = *depth;
+                            node.user_data.sig_freq = *freq;
+                            node.user_data.sig_angle = *angle;
+                        }
+                        should_reevaluate = true;
+                    }
+                    ene::NodeResponse::User(EditorResponse::SetTransfer(node_id, mode, amount, radius)) => {
+                        if let Some(node) = self.state.graph.nodes.get_mut(*node_id) {
+                            node.user_data.xfer_mode = *mode;
+                            node.user_data.xfer_amount = *amount;
+                            node.user_data.xfer_radius = *radius;
+                        }
+                        should_reevaluate = true;
+                    }
+                    ene::NodeResponse::User(EditorResponse::SetLfo(node_id, shape, v, seed)) => {
+                        if let Some(node) = self.state.graph.nodes.get_mut(*node_id) {
+                            let d = &mut node.user_data;
+                            d.lfo_shape = *shape;
+                            d.lfo_rate = v[0];
+                            d.lfo_phase = v[1];
+                            d.lfo_duty = v[2];
+                            d.lfo_min = v[3];
+                            d.lfo_max = v[4];
+                            d.lfo_seed = *seed;
+                        }
+                        should_reevaluate = true;
+                    }
+                    ene::NodeResponse::User(EditorResponse::SetBeat(node_id, band, v, use_bpm)) => {
+                        if let Some(node) = self.state.graph.nodes.get_mut(*node_id) {
+                            let d = &mut node.user_data;
+                            d.audio_band = *band;
+                            d.beat_sensitivity = v[0];
+                            d.beat_min_gap = v[1];
+                            d.beat_bpm = v[2];
+                            d.beat_attack = v[3];
+                            d.beat_decay = v[4];
+                            d.beat_use_bpm = *use_bpm;
+                        }
+                        should_reevaluate = true;
+                    }
+                    ene::NodeResponse::User(EditorResponse::SetStats(node_id, kind, gain, invert)) => {
+                        if let Some(node) = self.state.graph.nodes.get_mut(*node_id) {
+                            node.user_data.stats_kind = *kind;
+                            node.user_data.stats_gain = *gain;
+                            node.user_data.stats_invert = *invert;
+                        }
+                        should_reevaluate = true;
+                    }
+                    ene::NodeResponse::User(EditorResponse::SetSlit(node_id, mode, depth, block, smooth)) => {
+                        if let Some(node) = self.state.graph.nodes.get_mut(*node_id) {
+                            let d = &mut node.user_data;
+                            d.slit_mode = *mode;
+                            d.slit_depth = *depth;
+                            d.slit_block = *block;
+                            d.slit_smooth = *smooth;
+                            let keep = d.slit_depth.saturating_sub(1) as usize;
+                            d.slit_history.truncate(keep);
+                        }
+                        should_reevaluate = true;
+                    }
+                    ene::NodeResponse::User(EditorResponse::ResetSlit(node_id)) => {
+                        if let Some(node) = self.state.graph.nodes.get_mut(*node_id) {
+                            node.user_data.slit_history.clear();
+                        }
+                        should_reevaluate = true;
+                    }
+                    ene::NodeResponse::User(EditorResponse::SetVhs(node_id, v, seed)) => {
+                        if let Some(node) = self.state.graph.nodes.get_mut(*node_id) {
+                            let d = &mut node.user_data;
+                            d.vhs_bleed = v[0];
+                            d.vhs_tracking = v[1];
+                            d.vhs_noise = v[2];
+                            d.vhs_wobble = v[3];
+                            d.vhs_fade = v[4];
+                            d.vhs_seed = *seed;
+                        }
+                        should_reevaluate = true;
+                    }
+                    ene::NodeResponse::User(EditorResponse::SetPatternEqualize(node_id, eq)) => {
+                        if let Some(node) = self.state.graph.nodes.get_mut(*node_id) {
+                            node.user_data.pattern_equalize = *eq;
+                        }
+                        should_reevaluate = true;
+                    }
+                    ene::NodeResponse::User(EditorResponse::SetGroup(node_id, name, knobs)) => {
+                        if let Some(node) = self.state.graph.nodes.get_mut(*node_id) {
+                            node.user_data.group_name = name.clone();
+                            node.user_data.group_knobs = *knobs;
+                        }
+                        should_reevaluate = true;
+                    }
+                    ene::NodeResponse::User(EditorResponse::Ungroup(node_id)) => {
+                        self.pending_ungroup = Some(*node_id);
+                    }
+                    ene::NodeResponse::User(EditorResponse::OpenGroup(node_id)) => {
+                        self.pending_open_group = Some(*node_id);
+                    }
+                    ene::NodeResponse::User(EditorResponse::SetDrivers(node_id, drivers)) => {
+                        if let Some(node) = self.state.graph.nodes.get_mut(*node_id) {
+                            node.user_data.drivers = drivers.clone();
+                        }
+                        should_reevaluate = true;
+                    }
+                    ene::NodeResponse::User(EditorResponse::SetPicker(node_id, b, rel, frame)) => {
+                        if let Some(node) = self.state.graph.nodes.get_mut(*node_id) {
+                            node.user_data.picker_source_b = *b;
+                            node.user_data.picker_relative = *rel;
+                            node.user_data.picker_frame = *frame;
+                        }
+                        should_reevaluate = true;
+                    }
+                    ene::NodeResponse::User(EditorResponse::SetPickerHere(node_id)) => {
+                        let f = self.timeline_frame() as i32;
+                        if let Some(node) = self.state.graph.nodes.get_mut(*node_id) {
+                            node.user_data.picker_relative = false;
+                            node.user_data.picker_frame = f;
+                        }
+                        should_reevaluate = true;
+                    }
+                    ene::NodeResponse::User(EditorResponse::SetVideoTrim(node_id, start, end)) => {
+                        if let Some(node) = self.state.graph.nodes.get_mut(*node_id) {
+                            node.user_data.video_trim_start = *start;
+                            node.user_data.video_trim_end = *end;
+                        }
+                    }
+                    ene::NodeResponse::User(EditorResponse::SetVideoTrimHere(node_id, is_end)) => {
+                        let secs = match &self.video_session {
+                            Some(sess) => self.video_frame as f32 / crate::video::fps_value(&sess.fps).max(1.0) as f32,
+                            None => 0.0,
+                        };
+                        if let Some(node) = self.state.graph.nodes.get_mut(*node_id) {
+                            if *is_end {
+                                node.user_data.video_trim_end = secs;
+                            } else {
+                                node.user_data.video_trim_start = secs;
+                            }
+                        }
+                        self.status = format!("Trim {} set to {secs:.2}s.", if *is_end { "end" } else { "start" });
+                    }
+                    ene::NodeResponse::User(EditorResponse::SetMask(node_id, shape, v, invert)) => {
+                        if let Some(node) = self.state.graph.nodes.get_mut(*node_id) {
+                            let d = &mut node.user_data;
+                            d.mask_shape = *shape;
+                            d.mask_cx = v[0];
+                            d.mask_cy = v[1];
+                            d.mask_w = v[2];
+                            d.mask_h = v[3];
+                            d.mask_angle = v[4];
+                            d.mask_feather = v[5];
+                            d.shape_invert = *invert;
+                        }
+                        should_reevaluate = true;
+                    }
+                    ene::NodeResponse::User(EditorResponse::SetPaint(node_id, brush, soft, invert, active, erase)) => {
+                        if let Some(node) = self.state.graph.nodes.get_mut(*node_id) {
+                            let d = &mut node.user_data;
+                            d.paint_brush = *brush;
+                            d.paint_soft = *soft;
+                            d.paint_invert = *invert;
+                            d.paint_active = *active;
+                            d.paint_erase = *erase;
+                        }
+                        should_reevaluate = true;
+                    }
+                    ene::NodeResponse::User(EditorResponse::ClearPaint(node_id)) => {
+                        if let Some(node) = self.state.graph.nodes.get_mut(*node_id) {
+                            node.user_data.paint_strokes.clear();
+                        }
+                        should_reevaluate = true;
+                    }
+                    ene::NodeResponse::User(EditorResponse::SetScript(node_id, r, g, b)) => {
+                        if let Some(node) = self.state.graph.nodes.get_mut(*node_id) {
+                            node.user_data.script_r = r.clone();
+                            node.user_data.script_g = g.clone();
+                            node.user_data.script_b = b.clone();
+                        }
+                        should_reevaluate = true;
+                    }
+                    ene::NodeResponse::User(EditorResponse::SetLive(node_id, dev, w, h, fps)) => {
+                        if let Some(node) = self.state.graph.nodes.get_mut(*node_id) {
+                            let d = &mut node.user_data;
+                            d.live_device = dev.clone();
+                            d.live_w = *w;
+                            d.live_h = *h;
+                            d.live_fps = *fps;
+                        }
+                        should_reevaluate = true;
+                    }
+                    ene::NodeResponse::User(EditorResponse::SetPaletteEditor(node_id, cols, locks, count, bits, live)) => {
+                        if let Some(node) = self.state.graph.nodes.get_mut(*node_id) {
+                            let d = &mut node.user_data;
+                            d.pal_colors = cols.clone();
+                            d.pal_locks = locks.clone();
+                            d.pal_count = *count;
+                            d.pal_bits = *bits;
+                            d.pal_live = *live;
+                        }
+                        should_reevaluate = true;
+                    }
+                    ene::NodeResponse::User(EditorResponse::PaletteAction(node_id, action)) => {
+                        self.palette_action(*node_id, *action);
+                        should_reevaluate = true;
+                    }
+                    ene::NodeResponse::User(EditorResponse::RandomiseNode(node_id)) => {
+                        self.randomise_node(*node_id);
+                        should_reevaluate = true;
+                    }
+                    ene::NodeResponse::User(EditorResponse::ToggleCollapse(node_id)) => {
+                        if let Some(node) = self.state.graph.nodes.get_mut(*node_id) {
+                            node.user_data.collapsed = !node.user_data.collapsed;
+                        }
+                    }
+                    ene::NodeResponse::User(EditorResponse::SetRandLocks(node_id, locks)) => {
+                        if let Some(node) = self.state.graph.nodes.get_mut(*node_id) {
+                            node.user_data.rand_locks = locks.clone();
+                        }
+                    }
+                    ene::NodeResponse::User(EditorResponse::SetTemporalPattern(node_id, pat)) => {
+                        if let Some(node) = self.state.graph.nodes.get_mut(*node_id) {
+                            node.user_data.temporal_pattern = *pat;
+                        }
+                        should_reevaluate = true;
+                    }
+                    ene::NodeResponse::User(EditorResponse::SetFx(node_id, v, text)) => {
+                        if let Some(node) = self.state.graph.nodes.get_mut(*node_id) {
+                            node.user_data.fx = *v;
+                            node.user_data.fx_text = text.clone();
+                        }
+                        should_reevaluate = true;
+                    }
+                    ene::NodeResponse::User(EditorResponse::SetJitter(node_id, band, amount, flicker, hold, seed)) => {
+                        if let Some(node) = self.state.graph.nodes.get_mut(*node_id) {
+                            let d = &mut node.user_data;
+                            d.jitter_band = *band;
+                            d.jitter_amount = *amount;
+                            d.jitter_flicker = *flicker;
+                            d.jitter_hold = *hold;
+                            d.jitter_seed = *seed;
+                        }
+                        should_reevaluate = true;
+                    }
+                    ene::NodeResponse::User(EditorResponse::LoadVideoFromNode(b)) => {
+                        self.pending_video_dialog = Some(*b);
+                    }
+                    ene::NodeResponse::User(EditorResponse::RetryLive(node_id)) => {
+                        if let Some(node) = self.state.graph.nodes.get(*node_id) {
+                            let key = live_key(&node.user_data);
+                            self.live.remove(&key);
+                        }
+                        self.live_devices = crate::video::list_capture_devices();
+                    }
+                    ene::NodeResponse::User(EditorResponse::RefreshDevices) => {
+                        self.live_devices = crate::video::list_capture_devices();
+                    }
+                    ene::NodeResponse::User(EditorResponse::SetController(node_id, key)) => {
+                        if let Some(node) = self.state.graph.nodes.get_mut(*node_id) {
+                            node.user_data.ctrl_key = key.clone();
+                        }
+                        should_reevaluate = true;
+                    }
+                    ene::NodeResponse::User(EditorResponse::LearnController(node_id)) => {
+                        self.control.ensure_started();
+                        self.learning = Some(*node_id);
+                        self.learn_from_gen = self.control.generation();
+                        self.status = "Learning: move a MIDI knob/fader or send an OSC message...".to_owned();
+                    }
+                    ene::NodeResponse::User(EditorResponse::SetAudioExport(node_id, on)) => {
+                        if let Some(node) = self.state.graph.nodes.get_mut(*node_id) {
+                            node.user_data.audio_for_export = *on;
+                        }
+                    }
+                    ene::NodeResponse::User(EditorResponse::SetKnob(node_id, idx, value)) => {
+                        if let Some(node) = self.state.graph.nodes.get_mut(*node_id) {
+                            node.user_data.knob_index = *idx;
+                            node.user_data.knob_value = *value;
                         }
                         should_reevaluate = true;
                     }
@@ -5424,9 +14465,23 @@ impl NodeEditorScreen {
             }
 
             if should_reevaluate {
-                self.reevaluate(ctx);
+                if self.preview_on_release && ctx.input(|i| i.pointer.any_down()) {
+                    self.pending_reeval = true;
+                } else {
+                    self.reevaluate(ctx);
+                }
             }
         });
+
+        // Undo history: commit once an edit gesture has finished (no mouse
+        // button held, no text field being typed in). A slow periodic
+        // check also catches edits that arrive through other paths.
+        let gesture_active = ctx.input(|i| i.pointer.any_down()) || ctx.egui_wants_keyboard_input();
+        if !gesture_active
+            && (self.history_dirty || self.history_last_check.elapsed() > std::time::Duration::from_millis(750))
+        {
+            self.commit_history();
+        }
     }
 
     /// Phase 7: runs every decoded frame of `node_id`'s loaded GIF
@@ -5469,7 +14524,7 @@ impl NodeEditorScreen {
             // downscale setting.
             self.reevaluate_scaled(ctx, 1);
             match &self.last_result {
-                Some(buf) => encoded.push((buf.clone(), *delay)),
+                Some(buf) => encoded.push((Buffer::clone(buf), *delay)),
                 None => {
                     self.status = format!(
                         "Export stopped: frame {} of {} didn't evaluate to an image -- check the graph \
@@ -5501,59 +14556,384 @@ impl NodeEditorScreen {
         }
     }
 
-    /// Rebuild a headless `dgraph::Graph` from the current editor graph
-    /// and evaluate the active output node. See the module doc for why
-    /// this rebuilds from scratch each time rather than patching
-    /// incrementally.
-    fn reevaluate(&mut self, ctx: &egui::Context) {
-        self.reevaluate_scaled(ctx, self.preview_downscale);
+    /// Change fingerprint of one editor node: everything that determines
+    /// its engine `NodeKind` -- saved parameters (via its `ProjectNode`),
+    /// input wiring, runtime sources (images, video frames, feedback
+    /// trail, LUT/audio tables) and, for time-driven nodes, the timeline
+    /// position. Same fingerprint => the engine keeps that node's cache.
+    fn node_fingerprint(&self, editor_id: ene::NodeId, id_map: &HashMap<ene::NodeId, dgraph::NodeId>) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        let node = &self.state.graph.nodes[editor_id];
+        let data = &node.user_data;
+        let mut pn = self.project_node_of(0, editor_id);
+        // Canvas position and identity never affect evaluation.
+        pn.x = 0.0;
+        pn.y = 0.0;
+        pn.uid = 0;
+        serde_json::to_string(&pn).unwrap_or_default().hash(&mut h);
+        let (ins, _) = data.template.ports();
+        for &port in ins.iter().chain(data.template.modulation_ports().iter()) {
+            format!("{:?}", resolve_input(&self.state.graph, node, port, id_map)).hash(&mut h);
+        }
+        if data.template.has_effect_mask() {
+            format!("{:?}", resolve_input(&self.state.graph, node, EFFECT_MASK_PORT, id_map)).hash(&mut h);
+        }
+        hash_buffer_sig(data.image.as_ref(), &mut h);
+        hash_buffer_sig(data.feedback_prev.as_deref(), &mut h);
+        if data.template.mosh_variant().is_some() {
+            hash_buffer_sig(data.mosh_held.as_ref(), &mut h);
+            hash_buffer_sig(data.mosh_prev.as_ref(), &mut h);
+            hash_buffer_sig(data.mosh_pair.as_ref().map(|p| &p.0), &mut h);
+            self.timeline_frame().hash(&mut h);
+        }
+        if data.template == EditorNodeTemplate::ImageStats {
+            hash_buffer_sig(data.mosh_prev.as_ref(), &mut h);
+        }
+        if matches!(data.template, EditorNodeTemplate::AudioReactive | EditorNodeTemplate::BeatPulse) {
+            self.soundtrack.as_ref().map(|(_, e)| std::sync::Arc::as_ptr(e) as usize).hash(&mut h);
+        }
+        if matches!(data.template, EditorNodeTemplate::GroupInputA | EditorNodeTemplate::GroupInputB) {
+            let i = if data.template == EditorNodeTemplate::GroupInputA { 0 } else { 1 };
+            hash_buffer_sig(self.group_input_images[i].as_ref().map(|(b, _)| b), &mut h);
+        }
+        if data.template == EditorNodeTemplate::TimeDisplace {
+            data.slit_history.len().hash(&mut h);
+            data.slit_history.first().map(|a| std::sync::Arc::as_ptr(a) as usize).hash(&mut h);
+        }
+        if matches!(data.template, EditorNodeTemplate::Lfo | EditorNodeTemplate::BeatPulse | EditorNodeTemplate::Vhs) {
+            self.current_time.to_bits().hash(&mut h);
+            self.timeline_frame().hash(&mut h);
+            self.timeline_override_secs.map(f32::to_bits).hash(&mut h);
+            self.video_session.as_ref().map(|v| (v.frames.len(), v.fps.clone())).hash(&mut h);
+            self.anim_frames.hash(&mut h);
+            self.anim_fps.to_bits().hash(&mut h);
+        }
+        data.gif_frame_index.hash(&mut h);
+        data.lut.as_ref().map(|a| std::sync::Arc::as_ptr(a) as usize).hash(&mut h);
+        data.audio_env.as_ref().map(|a| std::sync::Arc::as_ptr(a) as usize).hash(&mut h);
+        match data.template {
+            EditorNodeTemplate::VideoFrameIn => hash_buffer_sig(self.video_current_frame.as_ref(), &mut h),
+            EditorNodeTemplate::VideoFramePicker => format!("{:?}", self.picker_frame_path(data)).hash(&mut h),
+            EditorNodeTemplate::LiveInput => self.live.get(&live_key(data)).map(|c| c.generation()).hash(&mut h),
+            EditorNodeTemplate::Controller => self.control.value(&data.ctrl_key).to_bits().hash(&mut h),
+            EditorNodeTemplate::PixelScript => self.current_time.to_bits().hash(&mut h),
+            EditorNodeTemplate::ScanJitter => self.timeline_frame().hash(&mut h),
+            t if t.fx_kind().is_some_and(|k| k.animated()) => {
+                self.current_time.to_bits().hash(&mut h);
+                self.timeline_frame().hash(&mut h);
+            }
+            EditorNodeTemplate::LineContour if data.line_noise_amount != 0.0 => {
+                self.current_time.to_bits().hash(&mut h);
+                self.timeline_frame().hash(&mut h);
+            }
+            EditorNodeTemplate::PaintMask => self.primary_source_size().hash(&mut h),
+            EditorNodeTemplate::VideoFrameInB => hash_buffer_sig(self.video_current_frame_b.as_ref(), &mut h),
+            EditorNodeTemplate::Curve
+            | EditorNodeTemplate::TemporalNoise
+            | EditorNodeTemplate::Noise
+            | EditorNodeTemplate::AudioReactive => {
+                self.current_time.to_bits().hash(&mut h);
+                self.timeline_override_secs.map(f32::to_bits).hash(&mut h);
+                self.video_session.as_ref().map(|v| (v.frames.len(), v.fps.clone())).hash(&mut h);
+            }
+            _ => {}
+        }
+        h.finish()
     }
 
-    /// The real evaluator, at an integer source-downscale `factor` (`1` =
-    /// full resolution). The interactive preview passes
-    /// `self.preview_downscale` via `reevaluate`; exports and one-shot
-    /// applies (preset apply, project load, GIF frame export) pass `1` so
-    /// what gets saved is always full quality regardless of the live
-    /// preview's speed setting.
-    fn reevaluate_scaled(&mut self, ctx: &egui::Context, downscale: u32) {
-        let Some(active) = self.active_output else {
-            self.result_texture = None;
-            self.last_result = None;
+    pub fn reevaluate(&mut self, ctx: &egui::Context) {
+        if self.preview_paused && !self.headless && !self.in_play_advance {
+            self.pending_reeval = true;
             return;
-        };
-
-        let mut engine = dgraph::Graph::new();
-        let mut id_map: HashMap<ene::NodeId, dgraph::NodeId> = HashMap::new();
-
-        // Pass 1: allocate an engine node (placeholder kind) for every
-        // editor node, so every InputRef we build in pass 2 can resolve
-        // to a valid id regardless of node creation order.
-        for (editor_id, _node) in self.state.graph.nodes.iter() {
-            let our_id = engine.add_node(dgraph::NodeKind::ImageOutput { input: None });
-            id_map.insert(editor_id, our_id);
         }
+        if !self.in_play_advance && !self.play_cache.is_empty() {
+            self.play_cache.clear();
+        }
+        self.reevaluate_scaled(ctx, self.preview_downscale);
+        // Auto preview resolution: nudge `preview_downscale` toward a
+        // target eval time so interaction stays responsive. One step per
+        // eval, on a 1/2/4/8 ladder, with hysteresis so it doesn't
+        // oscillate. The new value takes effect on the next re-eval (an
+        // edit), so this doesn't loop on its own.
+        if self.auto_preview && self.last_eval_ms > 0.0 {
+            const LADDER: [u32; 4] = [1, 2, 4, 8];
+            let idx = LADDER.iter().position(|&d| d == self.preview_downscale).unwrap_or(0);
+            let new_idx = if self.last_eval_ms > 45.0 && idx + 1 < LADDER.len() {
+                idx + 1 // too slow -> coarser
+            } else if self.last_eval_ms < 8.0 && idx > 0 && !self.playing {
+                // Going one step finer costs ~4x, so only do it when that
+                // would still fit the budget (otherwise it flip-flops every
+                // frame), and never mid-playback.
+                idx - 1 // plenty of headroom -> finer
+            } else {
+                idx
+            };
+            self.preview_downscale = LADDER[new_idx];
+        }
+    }
 
-        // Pass 2: fill in each node's real kind, resolving wires via
-        // the editor graph's connection map.
-        for (editor_id, node) in self.state.graph.nodes.iter() {
-            let data = &node.user_data;
+    /// Build the engine `NodeKind` for one editor node of `graph` (the
+    /// main graph, or a Group's sub-graph with `gctx` describing the
+    /// group's inputs and knobs).
+    fn build_kind(
+        &self,
+        graph: &ene::Graph<EditorNodeData, EditorDataType, EditorValueType>,
+        node: &ene::Node<EditorNodeData>,
+        id_map: &HashMap<ene::NodeId, dgraph::NodeId>,
+        downscale: u32,
+        gctx: Option<&GroupCtx>,
+    ) -> dgraph::NodeKind {
+        self.build_kind_with(graph, node, &node.user_data, id_map, downscale, gctx)
+    }
 
-            let kind = match data.template {
+    /// `build_kind` with explicit node data (parameter drivers pass a
+    /// modified copy).
+    fn build_kind_with(
+        &self,
+        graph: &ene::Graph<EditorNodeData, EditorDataType, EditorValueType>,
+        node: &ene::Node<EditorNodeData>,
+        data: &EditorNodeData,
+        id_map: &HashMap<ene::NodeId, dgraph::NodeId>,
+        downscale: u32,
+        gctx: Option<&GroupCtx>,
+    ) -> dgraph::NodeKind {
+        // Preview runs on a downscaled source: shrink pixel-sized settings
+        // by the same factor so the look (line spacing, dot size, glow
+        // radius...) matches full resolution instead of jumping when the
+        // preview resolution changes.
+        let scaled_copy;
+        let data = if downscale > 1 && scales_with_resolution(data.template) {
+            scaled_copy = scale_pixel_params(data, downscale);
+            &scaled_copy
+        } else {
+            data
+        };
+        if data.bypassed && data.template.is_bypassable() {
+                dgraph::NodeKind::Bypass {
+                    input: resolve_input(graph, node, data.template.primary_input_port(), id_map),
+                }
+            } else {
+            match data.template {
                 EditorNodeTemplate::ImageInput => {
-                    let src = data.image.clone().unwrap_or_else(|| Buffer::new(1, 1));
                     // Preview-speed downscale (16e): shrink the source
                     // before the graph runs, so an interactive re-eval
                     // touches far fewer pixels. `downscale == 1` (exports,
                     // one-shot applies) leaves it full resolution.
-                    let src = if downscale > 1 {
-                        dither_core::resize::downscale_box(&src, downscale)
-                    } else {
-                        src
-                    };
-                    dgraph::NodeKind::ImageInput { image: src }
+                    dgraph::NodeKind::ImageInput { image: scaled_source(data.image.as_ref(), downscale) }
                 }
+                EditorNodeTemplate::LineTaper
+                | EditorNodeTemplate::ParticleScatter
+                | EditorNodeTemplate::EdgeTraceLines
+                | EditorNodeTemplate::ChromaticLineSplit
+                | EditorNodeTemplate::Afterglow
+                | EditorNodeTemplate::DepthFromImage
+                | EditorNodeTemplate::SubjectIsolation
+                | EditorNodeTemplate::GlowStreaks
+                | EditorNodeTemplate::TextOverlay
+                | EditorNodeTemplate::HalftoneLines
+            | EditorNodeTemplate::DitherLab
+            | EditorNodeTemplate::ReactionDiffusion
+            | EditorNodeTemplate::CellularAutomata
+            | EditorNodeTemplate::ParticleFlow
+            | EditorNodeTemplate::CoherentDiffusion
+            | EditorNodeTemplate::KeyMask
+            | EditorNodeTemplate::ScopeLines => dgraph::NodeKind::Fx {
+                    input: resolve_input(graph, node, "image", id_map),
+                    guide: resolve_input(graph, node, "guide", id_map),
+                    extra: [None, None],
+                    kind: data.template.fx_kind().unwrap_or(dither_core::dither::fx::FxKind::LineTaper),
+                    params: data.fx,
+                    text: data.fx_text.clone(),
+                    time: self.timeline_seconds(Some(self.anim_frames as f32 / self.anim_fps.max(1.0))),
+                    prev: data.feedback_prev.clone(),
+                },
+                EditorNodeTemplate::MaskMerge => dgraph::NodeKind::Fx {
+                    input: resolve_input(graph, node, "inside", id_map),
+                    guide: resolve_input(graph, node, "outside", id_map),
+                    extra: [resolve_input(graph, node, "mask", id_map), resolve_input(graph, node, "source", id_map)],
+                    kind: dither_core::dither::fx::FxKind::MaskMerge,
+                    params: data.fx,
+                    text: String::new(),
+                    time: 0.0,
+                    prev: None,
+                },
+                EditorNodeTemplate::MaskMath => dgraph::NodeKind::Fx {
+                    input: resolve_input(graph, node, "a", id_map),
+                    guide: resolve_input(graph, node, "b", id_map),
+                    extra: [None, None],
+                    kind: dither_core::dither::fx::FxKind::MaskMath,
+                    params: data.fx,
+                    text: String::new(),
+                    time: 0.0,
+                    prev: None,
+                },
+                EditorNodeTemplate::PaletteEditor => dgraph::NodeKind::PaletteEdit {
+                    input: resolve_input(graph, node, "image", id_map),
+                    colors: data.pal_colors.clone(),
+                    locks: data.pal_locks.clone(),
+                    count: data.pal_count,
+                    bits: data.pal_bits,
+                    live: data.pal_live,
+                },
+                EditorNodeTemplate::ScanJitter => dgraph::NodeKind::ScanJitter {
+                    input: resolve_input(graph, node, "image", id_map),
+                    band: data.jitter_band,
+                    amount: data.jitter_amount,
+                    flicker: data.jitter_flicker,
+                    frame: self.timeline_frame() / data.jitter_hold.max(1),
+                    seed: data.jitter_seed,
+                },
+                EditorNodeTemplate::ShapeMask => dgraph::NodeKind::ShapeMask {
+                    input: resolve_input(graph, node, "size", id_map),
+                    width: (data.gen_width / downscale.max(1)).max(1),
+                    height: (data.gen_height / downscale.max(1)).max(1),
+                    shape: data.mask_shape,
+                    cx: data.mask_cx,
+                    cy: data.mask_cy,
+                    w: data.mask_w,
+                    h: data.mask_h,
+                    angle_deg: data.mask_angle,
+                    feather: data.mask_feather,
+                    invert: data.shape_invert,
+                },
+                EditorNodeTemplate::PaintMask => {
+                    // Painted at the size of the 'size' input (resolved by a
+                    // downstream fit) or the primary source.
+                    let (w, h) = self
+                        .primary_source_size()
+                        .map(|(w, h)| ((w / downscale.max(1)).max(1), (h / downscale.max(1)).max(1)))
+                        .unwrap_or((512, 512));
+                    dgraph::NodeKind::ImageInput {
+                        image: std::sync::Arc::new(dither_core::dither::crossmod::paint_mask(
+                            w,
+                            h,
+                            &data.paint_strokes,
+                            data.paint_soft,
+                            data.paint_invert,
+                        )),
+                    }
+                }
+                EditorNodeTemplate::PixelScript => dgraph::NodeKind::PixelScript {
+                    input: resolve_input(graph, node, "image", id_map),
+                    r: data.script_r.clone(),
+                    g: data.script_g.clone(),
+                    b: data.script_b.clone(),
+                    time: self.current_time,
+                },
+                EditorNodeTemplate::LiveInput => {
+                    let frame = self.live.get(&live_key(data)).and_then(|c| c.latest());
+                    dgraph::NodeKind::ImageInput { image: scaled_shared(frame, downscale) }
+                }
+                EditorNodeTemplate::Controller => {
+                    let v = self.control.value(&data.ctrl_key).clamp(0.0, 1.0);
+                    dgraph::NodeKind::Curve { points: vec![(0.0, v), (1.0, v)], time: 0.0 }
+                }
+                EditorNodeTemplate::VideoFramePicker => {
+                    let src = self.picker_frame_path(data).and_then(|p| self.load_cached_frame(&p));
+                    dgraph::NodeKind::ImageInput { image: scaled_shared(src, downscale) }
+                }
+                EditorNodeTemplate::VideoFrameIn => {
+                    // Fed by the current video frame (scrubbed while
+                    // editing, advanced per-frame during render), not a
+                    // per-node image. Same preview downscale as ImageInput.
+                    dgraph::NodeKind::ImageInput { image: scaled_source(self.video_current_frame.as_ref(), downscale) }
+                }
+                EditorNodeTemplate::VideoFrameInB => {
+                    dgraph::NodeKind::ImageInput { image: scaled_source(self.video_current_frame_b.as_ref(), downscale) }
+                }
+                EditorNodeTemplate::VideoFrameOut => dgraph::NodeKind::ImageOutput {
+                    input: resolve_input(graph, node, "image", id_map),
+                },
+                EditorNodeTemplate::Curve => dgraph::NodeKind::Curve {
+                    points: data.curve_points.clone(),
+                    time: self.current_time,
+                },
+                EditorNodeTemplate::ContourLines => dgraph::NodeKind::ContourLines {
+                    input: resolve_input(graph, node, "image", id_map),
+                    bands: data.contour_bands,
+                    thickness: data.contour_thickness,
+                    invert: data.contour_invert,
+                },
+                EditorNodeTemplate::Halftone => dgraph::NodeKind::Halftone {
+                    input: resolve_input(graph, node, "image", id_map),
+                    cell: data.halftone_cell,
+                    angle_deg: data.halftone_angle,
+                    shape: data.halftone_shape,
+                    invert: data.halftone_invert,
+                },
+                EditorNodeTemplate::ChromaticAberration => dgraph::NodeKind::ChromaticAberration {
+                    input: resolve_input(graph, node, "image", id_map),
+                    amount: data.chroma_amount,
+                },
+                EditorNodeTemplate::Bloom => dgraph::NodeKind::Bloom {
+                    input: resolve_input(graph, node, "image", id_map),
+                    threshold: data.bloom_threshold,
+                    radius: data.blur_radius,
+                    intensity: data.bloom_intensity,
+                },
+                EditorNodeTemplate::ExtractChannel => dgraph::NodeKind::ExtractChannel {
+                    input: resolve_input(graph, node, "image", id_map),
+                    kind: data.channel_kind,
+                },
+                EditorNodeTemplate::CombineChannels => dgraph::NodeKind::CombineChannels {
+                    a: resolve_input(graph, node, "a", id_map),
+                    b: resolve_input(graph, node, "b", id_map),
+                    c: resolve_input(graph, node, "c", id_map),
+                    mode: data.join_mode,
+                },
+                EditorNodeTemplate::BuiltinPalette => dgraph::NodeKind::BuiltinPalette {
+                    preset: data.palette_preset,
+                },
+                EditorNodeTemplate::CmykHalftone => dgraph::NodeKind::CmykHalftone {
+                    input: resolve_input(graph, node, "image", id_map),
+                    cell: data.cmyk_cell,
+                },
+                EditorNodeTemplate::RiemersmaDither => dgraph::NodeKind::RiemersmaDither {
+                    input: resolve_input(graph, node, "image", id_map),
+                },
+                EditorNodeTemplate::FlowField => dgraph::NodeKind::FlowField {
+                    input: resolve_input(graph, node, "image", id_map),
+                    spacing: data.flow_spacing,
+                    length: data.flow_length,
+                    invert: data.flow_invert,
+                },
+                EditorNodeTemplate::AsciiDither => dgraph::NodeKind::AsciiDither {
+                    input: resolve_input(graph, node, "image", id_map),
+                    cell: data.ascii_cell,
+                    invert: data.ascii_invert,
+                },
+                EditorNodeTemplate::GradientMap => dgraph::NodeKind::GradientMap {
+                    input: resolve_input(graph, node, "image", id_map),
+                    palette_input: resolve_input(graph, node, "palette", id_map),
+                },
+                EditorNodeTemplate::JpegGlitch => dgraph::NodeKind::JpegGlitch {
+                    input: resolve_input(graph, node, "image", id_map),
+                    quality: data.jpeg_quality,
+                    block_shift: data.jpeg_block_shift,
+                    corruption: data.jpeg_corruption,
+                    seed: data.jpeg_seed,
+                },
+                EditorNodeTemplate::LineContour => dgraph::NodeKind::LineContour {
+                    input: resolve_input(graph, node, "image", id_map),
+                    modulation: resolve_input(graph, node, "modulation", id_map),
+                    spacing: data.line_spacing,
+                    thickness: data.line_thickness,
+                    amount: data.line_amount,
+                    vertical: data.line_vertical,
+                    invert: data.line_invert,
+                    dot_spacing: data.line_dot_spacing,
+                    noise: dither_core::dither::effects::LineNoise {
+                        amount: data.line_noise_amount,
+                        length: data.line_noise_length,
+                        speed: data.line_noise_speed,
+                        spike: data.line_noise_spike,
+                        time: self.timeline_seconds(Some(self.anim_frames as f32 / self.anim_fps.max(1.0))),
+                        seed: data.line_noise_seed,
+                    },
+                },
                 EditorNodeTemplate::Grayscale => dgraph::NodeKind::Grayscale {
-                    input: resolve_input(&self.state.graph, node, "image", &id_map),
+                    input: resolve_input(graph, node, "image", id_map),
                 },
                 EditorNodeTemplate::BayerPattern => dgraph::NodeKind::BayerPattern {
                     size: data.bayer_size,
@@ -5563,47 +14943,51 @@ impl NodeEditorScreen {
                     contrast: data.pattern_contrast,
                 },
                 EditorNodeTemplate::OrderedDither => dgraph::NodeKind::OrderedDither {
-                    input: resolve_input(&self.state.graph, node, "image", &id_map),
-                    pattern: resolve_input(&self.state.graph, node, "pattern", &id_map),
+                    input: resolve_input(graph, node, "image", id_map),
+                    pattern: resolve_input(graph, node, "pattern", id_map),
                 },
                 EditorNodeTemplate::ErrorDiffusion => dgraph::NodeKind::ErrorDiffusion {
-                    input: resolve_input(&self.state.graph, node, "image", &id_map),
+                    input: resolve_input(graph, node, "image", id_map),
                     kernel: data.kernel_choice.kernel(),
+                    serpentine: data.error_serpentine,
                 },
                 EditorNodeTemplate::RandomThreshold => dgraph::NodeKind::RandomThreshold {
-                    input: resolve_input(&self.state.graph, node, "image", &id_map),
+                    input: resolve_input(graph, node, "image", id_map),
                 },
                 EditorNodeTemplate::ModulatedDiffuse => dgraph::NodeKind::ModulatedDiffuse {
-                    input: resolve_input(&self.state.graph, node, "image", &id_map),
+                    input: resolve_input(graph, node, "image", id_map),
                     line_scale: data.line_scale,
                     warp_scale: data.warp_scale,
-                    mod_line: resolve_input(&self.state.graph, node, "mod_line", &id_map),
-                    mod_warp: resolve_input(&self.state.graph, node, "mod_warp", &id_map),
+                    mod_line: resolve_input(graph, node, "mod_line", id_map),
+                    mod_warp: resolve_input(graph, node, "mod_warp", id_map),
                 },
                 EditorNodeTemplate::Invert => dgraph::NodeKind::Invert {
-                    input: resolve_input(&self.state.graph, node, "image", &id_map),
+                    input: resolve_input(graph, node, "image", id_map),
                 },
                 EditorNodeTemplate::Downscale => dgraph::NodeKind::Downscale {
-                    input: resolve_input(&self.state.graph, node, "image", &id_map),
+                    input: resolve_input(graph, node, "image", id_map),
                     factor: data.downscale_factor,
+                    mod_factor: resolve_input(graph, node, "mod_factor", id_map),
                 },
                 EditorNodeTemplate::UpscaleNearest => dgraph::NodeKind::UpscaleNearest {
-                    input: resolve_input(&self.state.graph, node, "image", &id_map),
+                    input: resolve_input(graph, node, "image", id_map),
                     factor: data.upscale_factor,
+                    mod_factor: resolve_input(graph, node, "mod_factor", id_map),
                 },
                 EditorNodeTemplate::Blend => dgraph::NodeKind::Blend {
-                    a: resolve_input(&self.state.graph, node, "a", &id_map),
-                    b: resolve_input(&self.state.graph, node, "b", &id_map),
-                    mix_input: resolve_input(&self.state.graph, node, "mix_input", &id_map),
+                    a: resolve_input(graph, node, "a", id_map),
+                    b: resolve_input(graph, node, "b", id_map),
+                    mix_input: resolve_input(graph, node, "mix_input", id_map),
                     mix: data.blend_mix,
                 },
                 EditorNodeTemplate::Quantize => dgraph::NodeKind::Quantize {
-                    input: resolve_input(&self.state.graph, node, "image", &id_map),
+                    input: resolve_input(graph, node, "image", id_map),
                     levels: data.quantize_levels,
                     kernel: data.kernel_choice.kernel(),
+                    mod_levels: resolve_input(graph, node, "mod_levels", id_map),
                 },
                 EditorNodeTemplate::ColorDither => dgraph::NodeKind::ColorDither {
-                    input: resolve_input(&self.state.graph, node, "image", &id_map),
+                    input: resolve_input(graph, node, "image", id_map),
                     levels: data.quantize_levels,
                     kernel: data.kernel_choice.kernel(),
                 },
@@ -5615,12 +14999,12 @@ impl NodeEditorScreen {
                     contrast: data.pattern_contrast,
                 },
                 EditorNodeTemplate::MathExpr => dgraph::NodeKind::MathExpr {
-                    input: resolve_input(&self.state.graph, node, "image", &id_map),
+                    input: resolve_input(graph, node, "image", id_map),
                     expression: data.expression.clone(),
                 },
                 EditorNodeTemplate::SolidColor => dgraph::NodeKind::SolidColor { color: data.solid_color },
                 EditorNodeTemplate::SampleColor => dgraph::NodeKind::SampleColor {
-                    input: resolve_input(&self.state.graph, node, "image", &id_map),
+                    input: resolve_input(graph, node, "image", id_map),
                     point: if data.sample_use_point {
                         Some((data.sample_x, data.sample_y))
                     } else {
@@ -5629,104 +15013,106 @@ impl NodeEditorScreen {
                     chunk_radius: data.sample_chunk_radius,
                 },
                 EditorNodeTemplate::Duotone => dgraph::NodeKind::Duotone {
-                    input: resolve_input(&self.state.graph, node, "image", &id_map),
-                    shadow_input: resolve_input(&self.state.graph, node, "shadow", &id_map),
-                    highlight_input: resolve_input(&self.state.graph, node, "highlight", &id_map),
+                    input: resolve_input(graph, node, "image", id_map),
+                    shadow_input: resolve_input(graph, node, "shadow", id_map),
+                    highlight_input: resolve_input(graph, node, "highlight", id_map),
                     shadow_default: data.duotone_shadow,
                     highlight_default: data.duotone_highlight,
                 },
                 EditorNodeTemplate::ColorGrid => dgraph::NodeKind::ColorGrid {
-                    input: resolve_input(&self.state.graph, node, "image", &id_map),
+                    input: resolve_input(graph, node, "image", id_map),
                     interval: data.color_grid_interval,
                     sample_radius: data.sample_chunk_radius,
                     brightness_mix: data.color_grid_brightness_mix,
                     opacity: data.blend_mix,
-                    mod_mix: resolve_input(&self.state.graph, node, "mod_mix", &id_map),
-                    mod_opacity: resolve_input(&self.state.graph, node, "mod_opacity", &id_map),
+                    mod_mix: resolve_input(graph, node, "mod_mix", id_map),
+                    mod_opacity: resolve_input(graph, node, "mod_opacity", id_map),
                 },
                 EditorNodeTemplate::Mask => dgraph::NodeKind::Mask {
-                    a: resolve_input(&self.state.graph, node, "a", &id_map),
-                    b: resolve_input(&self.state.graph, node, "b", &id_map),
-                    mask: resolve_input(&self.state.graph, node, "mask", &id_map),
+                    a: resolve_input(graph, node, "a", id_map),
+                    b: resolve_input(graph, node, "b", id_map),
+                    mask: resolve_input(graph, node, "mask", id_map),
                     invert: data.mask_invert,
                 },
                 EditorNodeTemplate::ChannelShift => dgraph::NodeKind::ChannelShift {
-                    input: resolve_input(&self.state.graph, node, "image", &id_map),
+                    input: resolve_input(graph, node, "image", id_map),
                     shift_r: data.shift_r,
                     shift_g: data.shift_g,
                     shift_b: data.shift_b,
                 },
                 EditorNodeTemplate::PixelSort => dgraph::NodeKind::PixelSort {
-                    input: resolve_input(&self.state.graph, node, "image", &id_map),
+                    input: resolve_input(graph, node, "image", id_map),
                     threshold_low: data.pixel_sort_low,
                     threshold_high: data.pixel_sort_high,
                     vertical: data.pixel_sort_vertical,
                 },
                 EditorNodeTemplate::BlockDisplace => dgraph::NodeKind::BlockDisplace {
-                    input: resolve_input(&self.state.graph, node, "image", &id_map),
+                    input: resolve_input(graph, node, "image", id_map),
                     block_size: data.block_size,
                     max_offset: data.block_max_offset,
                     seed: data.block_seed,
+                    mod_offset: resolve_input(graph, node, "mod_offset", id_map),
                 },
                 EditorNodeTemplate::NoiseOverlay => dgraph::NodeKind::NoiseOverlay {
-                    input: resolve_input(&self.state.graph, node, "image", &id_map),
+                    input: resolve_input(graph, node, "image", id_map),
                     amount: data.noise_amount,
                     seed: data.noise_seed,
-                    modulation: resolve_input(&self.state.graph, node, "modulation", &id_map),
+                    modulation: resolve_input(graph, node, "modulation", id_map),
                 },
                 EditorNodeTemplate::ImageOutput => dgraph::NodeKind::ImageOutput {
-                    input: resolve_input(&self.state.graph, node, "image", &id_map),
+                    input: resolve_input(graph, node, "image", id_map),
                 },
                 EditorNodeTemplate::Split => dgraph::NodeKind::Split {
-                    input: resolve_input(&self.state.graph, node, "image", &id_map),
+                    input: resolve_input(graph, node, "image", id_map),
                 },
                 EditorNodeTemplate::Composite => dgraph::NodeKind::Composite {
-                    a: resolve_input(&self.state.graph, node, "a", &id_map),
-                    b: resolve_input(&self.state.graph, node, "b", &id_map),
+                    a: resolve_input(graph, node, "a", id_map),
+                    b: resolve_input(graph, node, "b", id_map),
                     mode: data.composite_mode,
                 },
                 EditorNodeTemplate::Blur => dgraph::NodeKind::Blur {
-                    input: resolve_input(&self.state.graph, node, "image", &id_map),
+                    input: resolve_input(graph, node, "image", id_map),
                     radius: data.blur_radius,
+                    mod_radius: resolve_input(graph, node, "mod_radius", id_map),
                 },
                 EditorNodeTemplate::Sharpen => dgraph::NodeKind::Sharpen {
-                    input: resolve_input(&self.state.graph, node, "image", &id_map),
+                    input: resolve_input(graph, node, "image", id_map),
                     amount: data.sharpen_amount,
                     radius: data.blur_radius,
-                    mod_amount: resolve_input(&self.state.graph, node, "mod_amount", &id_map),
+                    mod_amount: resolve_input(graph, node, "mod_amount", id_map),
                 },
                 EditorNodeTemplate::EdgeDetect => dgraph::NodeKind::EdgeDetect {
-                    input: resolve_input(&self.state.graph, node, "image", &id_map),
+                    input: resolve_input(graph, node, "image", id_map),
                 },
                 EditorNodeTemplate::BrightnessContrast => dgraph::NodeKind::BrightnessContrast {
-                    input: resolve_input(&self.state.graph, node, "image", &id_map),
+                    input: resolve_input(graph, node, "image", id_map),
                     brightness: data.brightness,
                     contrast: data.contrast,
-                    mod_brightness: resolve_input(&self.state.graph, node, "mod_brightness", &id_map),
-                    mod_contrast: resolve_input(&self.state.graph, node, "mod_contrast", &id_map),
+                    mod_brightness: resolve_input(graph, node, "mod_brightness", id_map),
+                    mod_contrast: resolve_input(graph, node, "mod_contrast", id_map),
                 },
                 EditorNodeTemplate::Gamma => dgraph::NodeKind::Gamma {
-                    input: resolve_input(&self.state.graph, node, "image", &id_map),
+                    input: resolve_input(graph, node, "image", id_map),
                     gamma: data.gamma_value,
-                    modulation: resolve_input(&self.state.graph, node, "modulation", &id_map),
+                    modulation: resolve_input(graph, node, "modulation", id_map),
                 },
                 EditorNodeTemplate::HsvAdjust => dgraph::NodeKind::HsvAdjust {
-                    input: resolve_input(&self.state.graph, node, "image", &id_map),
+                    input: resolve_input(graph, node, "image", id_map),
                     hue_shift: data.hue_shift,
                     sat_mul: data.sat_mul,
                     val_mul: data.val_mul,
-                    mod_hue: resolve_input(&self.state.graph, node, "mod_hue", &id_map),
-                    mod_sat: resolve_input(&self.state.graph, node, "mod_sat", &id_map),
-                    mod_val: resolve_input(&self.state.graph, node, "mod_val", &id_map),
+                    mod_hue: resolve_input(graph, node, "mod_hue", id_map),
+                    mod_sat: resolve_input(graph, node, "mod_sat", id_map),
+                    mod_val: resolve_input(graph, node, "mod_val", id_map),
                 },
                 EditorNodeTemplate::Vignette => dgraph::NodeKind::Vignette {
-                    input: resolve_input(&self.state.graph, node, "image", &id_map),
-                    strength_input: resolve_input(&self.state.graph, node, "strength_input", &id_map),
+                    input: resolve_input(graph, node, "image", id_map),
+                    strength_input: resolve_input(graph, node, "strength_input", id_map),
                     strength: data.vignette_strength,
                     radius: data.vignette_radius,
                 },
                 EditorNodeTemplate::FlipRotate => dgraph::NodeKind::FlipRotate {
-                    input: resolve_input(&self.state.graph, node, "image", &id_map),
+                    input: resolve_input(graph, node, "image", id_map),
                     mode: data.flip_rotate_mode,
                 },
                 EditorNodeTemplate::Checkerboard => dgraph::NodeKind::Checkerboard {
@@ -5774,37 +15160,38 @@ impl NodeEditorScreen {
                     contrast: data.pattern_contrast,
                 },
                 EditorNodeTemplate::PatternWarp => dgraph::NodeKind::PatternWarp {
-                    input: resolve_input(&self.state.graph, node, "pattern", &id_map),
+                    input: resolve_input(graph, node, "pattern", id_map),
                     amount: data.warp_amount,
                     scale: data.distort_scale,
                 },
                 EditorNodeTemplate::DomainWarp => dgraph::NodeKind::DomainWarp {
-                    input: resolve_input(&self.state.graph, node, "image", &id_map),
+                    input: resolve_input(graph, node, "image", id_map),
                     amount: data.warp_amount,
                     scale: data.distort_scale,
-                    mod_amount: resolve_input(&self.state.graph, node, "mod_amount", &id_map),
+                    mod_amount: resolve_input(graph, node, "mod_amount", id_map),
                 },
                 EditorNodeTemplate::Scanlines => dgraph::NodeKind::Scanlines {
-                    input: resolve_input(&self.state.graph, node, "image", &id_map),
+                    input: resolve_input(graph, node, "image", id_map),
                     spacing: data.scanline_spacing,
                     thickness: data.scanline_thickness,
                     strength: data.scanline_strength,
                     vertical: data.scanline_vertical,
-                    mod_strength: resolve_input(&self.state.graph, node, "mod_strength", &id_map),
+                    mod_strength: resolve_input(graph, node, "mod_strength", id_map),
                 },
                 EditorNodeTemplate::DisplaceImage => dgraph::NodeKind::DisplaceImage {
-                    input: resolve_input(&self.state.graph, node, "image", &id_map),
-                    map: resolve_input(&self.state.graph, node, "map", &id_map),
+                    input: resolve_input(graph, node, "image", id_map),
+                    map: resolve_input(graph, node, "map", id_map),
                     x_strength: data.displace_x_strength,
                     y_strength: data.displace_y_strength,
+                    mod_strength: resolve_input(graph, node, "mod_strength", id_map),
                 },
                 EditorNodeTemplate::DisplacePattern => dgraph::NodeKind::DisplacePattern {
-                    input: resolve_input(&self.state.graph, node, "pattern", &id_map),
-                    map: resolve_input(&self.state.graph, node, "map", &id_map),
+                    input: resolve_input(graph, node, "pattern", id_map),
+                    map: resolve_input(graph, node, "map", id_map),
                     amount: data.displace_amount,
                 },
                 EditorNodeTemplate::Convert => dgraph::NodeKind::Convert {
-                    input: resolve_input(&self.state.graph, node, "input", &id_map),
+                    input: resolve_input(graph, node, "input", id_map),
                     to: match data.convert_to {
                         EditorDataType::Image => dgraph::ConvertKind::Image,
                         EditorDataType::Pattern => dgraph::ConvertKind::Pattern,
@@ -5820,23 +15207,23 @@ impl NodeEditorScreen {
                     palette_size: data.palette_size,
                 },
                 EditorNodeTemplate::PaletteExtract => dgraph::NodeKind::PaletteExtract {
-                    input: resolve_input(&self.state.graph, node, "image", &id_map),
+                    input: resolve_input(graph, node, "image", id_map),
                     colors: data.palette_size,
                 },
                 EditorNodeTemplate::PaletteFromRegion => dgraph::NodeKind::PaletteFromRegion {
-                    input: resolve_input(&self.state.graph, node, "image", &id_map),
+                    input: resolve_input(graph, node, "image", id_map),
                     x: data.sample_x,
                     y: data.sample_y,
                     radius: data.sample_chunk_radius,
                     colors: data.palette_size,
                 },
                 EditorNodeTemplate::PaletteQuantize => dgraph::NodeKind::PaletteQuantize {
-                    input: resolve_input(&self.state.graph, node, "image", &id_map),
-                    palette_input: resolve_input(&self.state.graph, node, "palette", &id_map),
+                    input: resolve_input(graph, node, "image", id_map),
+                    palette_input: resolve_input(graph, node, "palette", id_map),
                 },
                 EditorNodeTemplate::PaletteDither => dgraph::NodeKind::PaletteDither {
-                    input: resolve_input(&self.state.graph, node, "image", &id_map),
-                    palette_input: resolve_input(&self.state.graph, node, "palette", &id_map),
+                    input: resolve_input(graph, node, "image", id_map),
+                    palette_input: resolve_input(graph, node, "palette", id_map),
                     matrix_size: data.bayer_size,
                 },
                 EditorNodeTemplate::BlueNoisePattern => dgraph::NodeKind::BlueNoisePattern {
@@ -5848,103 +15235,109 @@ impl NodeEditorScreen {
                     contrast: data.pattern_contrast,
                 },
                 EditorNodeTemplate::HueRotate => dgraph::NodeKind::HueRotate {
-                    input: resolve_input(&self.state.graph, node, "image", &id_map),
+                    input: resolve_input(graph, node, "image", id_map),
                     degrees: data.hue_shift,
-                    modulation: resolve_input(&self.state.graph, node, "modulation", &id_map),
+                    modulation: resolve_input(graph, node, "modulation", id_map),
                 },
                 EditorNodeTemplate::ColorBalance => dgraph::NodeKind::ColorBalance {
-                    input: resolve_input(&self.state.graph, node, "image", &id_map),
+                    input: resolve_input(graph, node, "image", id_map),
                     shadows: data.cb_shadows,
                     midtones: data.cb_midtones,
                     highlights: data.cb_highlights,
-                    mod_shadows: resolve_input(&self.state.graph, node, "mod_shadows", &id_map),
-                    mod_midtones: resolve_input(&self.state.graph, node, "mod_midtones", &id_map),
-                    mod_highlights: resolve_input(&self.state.graph, node, "mod_highlights", &id_map),
+                    mod_shadows: resolve_input(graph, node, "mod_shadows", id_map),
+                    mod_midtones: resolve_input(graph, node, "mod_midtones", id_map),
+                    mod_highlights: resolve_input(graph, node, "mod_highlights", id_map),
                 },
                 EditorNodeTemplate::Mosaic => dgraph::NodeKind::Mosaic {
-                    input: resolve_input(&self.state.graph, node, "image", &id_map),
+                    input: resolve_input(graph, node, "image", id_map),
                     cell_size: data.gen_cell_size,
+                    mod_cell: resolve_input(graph, node, "mod_cell", id_map),
                 },
                 EditorNodeTemplate::Kuwahara => dgraph::NodeKind::Kuwahara {
-                    input: resolve_input(&self.state.graph, node, "image", &id_map),
+                    input: resolve_input(graph, node, "image", id_map),
                     radius: data.blur_radius,
+                    mod_radius: resolve_input(graph, node, "mod_radius", id_map),
                 },
                 EditorNodeTemplate::PinchBulge => dgraph::NodeKind::PinchBulge {
-                    input: resolve_input(&self.state.graph, node, "image", &id_map),
-                    modulation: resolve_input(&self.state.graph, node, "modulation", &id_map),
+                    input: resolve_input(graph, node, "image", id_map),
+                    modulation: resolve_input(graph, node, "modulation", id_map),
                     strength: data.warp_amount,
                     radius: data.vignette_radius,
                     center_x: data.sample_x,
                     center_y: data.sample_y,
                 },
                 EditorNodeTemplate::Ripple => dgraph::NodeKind::Ripple {
-                    input: resolve_input(&self.state.graph, node, "image", &id_map),
-                    modulation: resolve_input(&self.state.graph, node, "modulation", &id_map),
+                    input: resolve_input(graph, node, "image", id_map),
+                    modulation: resolve_input(graph, node, "modulation", id_map),
                     amplitude: data.warp_amount,
                     wavelength: data.distort_scale * 100.0,
                     center_x: data.sample_x,
                     center_y: data.sample_y,
                 },
                 EditorNodeTemplate::Sensor => dgraph::NodeKind::Sensor {
-                    input: resolve_input(&self.state.graph, node, "image", &id_map),
+                    input: resolve_input(graph, node, "image", id_map),
                     kind: data.sensor_kind,
                     area: data.sensor_area,
                 },
                 EditorNodeTemplate::SensorAdjust => dgraph::NodeKind::SensorAdjust {
-                    input: resolve_input(&self.state.graph, node, "modulation", &id_map),
+                    input: resolve_input(graph, node, "modulation", id_map),
                     gain: data.sensor_gain,
                     gamma: data.sensor_gamma,
                     smooth_radius: data.blur_radius,
                     invert: data.sensor_invert,
                 },
                 EditorNodeTemplate::PerspectiveSkew => dgraph::NodeKind::PerspectiveSkew {
-                    input: resolve_input(&self.state.graph, node, "image", &id_map),
+                    input: resolve_input(graph, node, "image", id_map),
                     skew: data.perspective_skew,
+                    mod_skew: resolve_input(graph, node, "mod_skew", id_map),
                 },
                 EditorNodeTemplate::SliceGlitch => dgraph::NodeKind::SliceGlitch {
-                    input: resolve_input(&self.state.graph, node, "image", &id_map),
+                    input: resolve_input(graph, node, "image", id_map),
                     slice_height: data.block_size,
                     max_offset: data.block_max_offset,
                     seed: data.block_seed,
+                    mod_offset: resolve_input(graph, node, "mod_offset", id_map),
                 },
                 EditorNodeTemplate::BitCrush => dgraph::NodeKind::BitCrush {
-                    input: resolve_input(&self.state.graph, node, "image", &id_map),
+                    input: resolve_input(graph, node, "image", id_map),
                     bits: data.bit_crush_bits,
-                    mod_bits: resolve_input(&self.state.graph, node, "mod_bits", &id_map),
+                    mod_bits: resolve_input(graph, node, "mod_bits", id_map),
                 },
                 EditorNodeTemplate::VoronoiCells => dgraph::NodeKind::VoronoiCells {
-                    input: resolve_input(&self.state.graph, node, "image", &id_map),
+                    input: resolve_input(graph, node, "image", id_map),
                     cell_count: data.pattern_cells_w,
                     seed: data.block_seed,
+                    mod_cells: resolve_input(graph, node, "mod_cells", id_map),
                 },
                 EditorNodeTemplate::Crop => dgraph::NodeKind::Crop {
-                    input: resolve_input(&self.state.graph, node, "image", &id_map),
+                    input: resolve_input(graph, node, "image", id_map),
                     x0: data.crop_x0,
                     y0: data.crop_y0,
                     x1: data.crop_x1,
                     y1: data.crop_y1,
                 },
                 EditorNodeTemplate::Tile => dgraph::NodeKind::Tile {
-                    input: resolve_input(&self.state.graph, node, "image", &id_map),
+                    input: resolve_input(graph, node, "image", id_map),
                     repeat_x: data.pattern_cells_w,
                     repeat_y: data.pattern_cells_h,
+                    mod_repeat: resolve_input(graph, node, "mod_repeat", id_map),
                 },
                 EditorNodeTemplate::Levels => dgraph::NodeKind::Levels {
-                    input: resolve_input(&self.state.graph, node, "image", &id_map),
+                    input: resolve_input(graph, node, "image", id_map),
                     black_point: data.brightness,
                     white_point: data.contrast,
                     gamma: data.gamma_value,
-                    mod_black: resolve_input(&self.state.graph, node, "mod_black", &id_map),
-                    mod_white: resolve_input(&self.state.graph, node, "mod_white", &id_map),
-                    mod_gamma: resolve_input(&self.state.graph, node, "mod_gamma", &id_map),
+                    mod_black: resolve_input(graph, node, "mod_black", id_map),
+                    mod_white: resolve_input(graph, node, "mod_white", id_map),
+                    mod_gamma: resolve_input(graph, node, "mod_gamma", id_map),
                 },
                 EditorNodeTemplate::ThresholdHard => dgraph::NodeKind::ThresholdHard {
-                    input: resolve_input(&self.state.graph, node, "image", &id_map),
+                    input: resolve_input(graph, node, "image", id_map),
                     threshold: data.threshold_value,
-                    modulation: resolve_input(&self.state.graph, node, "modulation", &id_map),
+                    modulation: resolve_input(graph, node, "modulation", id_map),
                 },
                 EditorNodeTemplate::Monitor => dgraph::NodeKind::Monitor {
-                    input: resolve_input(&self.state.graph, node, "modulation", &id_map),
+                    input: resolve_input(graph, node, "modulation", id_map),
                 },
                 EditorNodeTemplate::Field => dgraph::NodeKind::Field {
                     width: data.gen_width,
@@ -5957,63 +15350,537 @@ impl NodeEditorScreen {
                     scale: data.field_scale,
                 },
                 EditorNodeTemplate::ModMath => dgraph::NodeKind::ModMath {
-                    a: resolve_input(&self.state.graph, node, "a", &id_map),
-                    b: resolve_input(&self.state.graph, node, "b", &id_map),
+                    a: resolve_input(graph, node, "a", id_map),
+                    b: resolve_input(graph, node, "b", id_map),
                     op: data.mod_op,
                     a_const: data.mod_a_const,
                     b_const: data.mod_b_const,
                     mix: data.mod_mix,
                 },
+                EditorNodeTemplate::Datamosh
+            | EditorNodeTemplate::DatamoshTransition
+            | EditorNodeTemplate::MotionSmear
+            | EditorNodeTemplate::DatamoshBloom
+            | EditorNodeTemplate::MotionTransfer => dgraph::NodeKind::Datamosh {
+                    input: resolve_input(graph, node, "image", id_map),
+                    motion: resolve_input(graph, node, "motion", id_map),
+                    keyframe: resolve_input(graph, node, "keyframe", id_map),
+                    variant: data.template.mosh_variant().unwrap_or(dither_core::dither::crossmod::MoshVariant::Classic),
+                    block: data.mosh_block,
+                    search: data.mosh_search,
+                    amplify: data.mosh_amplify,
+                    residual: data.mosh_residual,
+                    heal: data.mosh_heal,
+                    start_frame: data.mosh_start,
+                    refresh_every: data.mosh_refresh,
+                    trigger: resolve_input(graph, node, "trigger", id_map),
+                    frame: self.timeline_frame(),
+                    prev_src: data.mosh_prev.clone(),
+                    held: data.mosh_held.clone(),
+                    bloom_pair: data.mosh_pair.clone(),
+                    capture: data.mosh_capture.clone(),
+                },
+                // Group: placeholder; `reevaluate_scaled` points it at the
+                // sub-graph's Group Output node.
+                EditorNodeTemplate::Group => dgraph::NodeKind::Bypass { input: None },
+                EditorNodeTemplate::GroupInputA | EditorNodeTemplate::GroupInputB => {
+                    let a = data.template == EditorNodeTemplate::GroupInputA;
+                    match gctx {
+                        Some(g) => dgraph::NodeKind::Bypass { input: if a { g.in_a } else { g.in_b } },
+                        // Editing inside a group: the input captured on entry.
+                        None => match &self.group_input_images[if a { 0 } else { 1 }] {
+                            Some((img, factor)) => {
+                                let img = if *factor == downscale {
+                                    img.clone()
+                                } else {
+                                    let w = (img.width * factor / downscale.max(1)).max(1);
+                                    let h = (img.height * factor / downscale.max(1)).max(1);
+                                    dither_core::resize::upscale_nearest(img, w, h)
+                                };
+                                dgraph::NodeKind::ImageInput { image: std::sync::Arc::new(img) }
+                            }
+                            None => dgraph::NodeKind::Bypass { input: None },
+                        },
+                    }
+                }
+                EditorNodeTemplate::GroupOutput => dgraph::NodeKind::Bypass {
+                    input: resolve_input(graph, node, "image", id_map),
+                },
+                EditorNodeTemplate::GroupKnob => {
+                    let k = (data.knob_index as usize).min(3);
+                    let v = gctx
+                        .map(|g| g.knobs[k])
+                        .or_else(|| self.group_stack.last().map(|f| f.knobs[k]))
+                        .unwrap_or(data.knob_value);
+                    dgraph::NodeKind::Curve { points: vec![(0.0, v), (1.0, v)], time: 0.0 }
+                }
+                EditorNodeTemplate::Lfo => dgraph::NodeKind::Lfo {
+                    shape: data.lfo_shape,
+                    rate_hz: data.lfo_rate,
+                    phase: data.lfo_phase,
+                    duty: data.lfo_duty,
+                    min: data.lfo_min,
+                    max: data.lfo_max,
+                    seed: data.lfo_seed,
+                    seconds: self.timeline_seconds(Some(self.anim_frames as f32 / self.anim_fps.max(1.0))),
+                },
+                EditorNodeTemplate::BeatPulse => dgraph::NodeKind::BeatPulse {
+                    env: data.audio_env.clone().or_else(|| self.soundtrack.as_ref().map(|(_, e)| e.clone())),
+                    band: data.audio_band,
+                    sensitivity: data.beat_sensitivity,
+                    min_gap: data.beat_min_gap,
+                    use_bpm: data.beat_use_bpm,
+                    bpm: data.beat_bpm,
+                    attack: data.beat_attack,
+                    decay: data.beat_decay,
+                    seconds: self.timeline_seconds(
+                        data.audio_env
+                            .as_ref()
+                            .or(self.soundtrack.as_ref().map(|(_, e)| e))
+                            .map(|e| e.duration)
+                            .or(Some(self.anim_frames as f32 / self.anim_fps.max(1.0))),
+                    ),
+                },
+                EditorNodeTemplate::ImageStats => dgraph::NodeKind::ImageStats {
+                    input: resolve_input(graph, node, "image", id_map),
+                    kind: data.stats_kind,
+                    gain: data.stats_gain,
+                    invert: data.stats_invert,
+                    prev: data.mosh_prev.clone(),
+                    capture: data.mosh_capture.clone(),
+                },
+                EditorNodeTemplate::TimeDisplace => dgraph::NodeKind::TimeDisplace {
+                    input: resolve_input(graph, node, "image", id_map),
+                    map: resolve_input(graph, node, "map", id_map),
+                    history: data.slit_history.clone(),
+                    mode: data.slit_mode,
+                    depth: data.slit_depth,
+                    block: data.slit_block,
+                    smooth: data.slit_smooth,
+                    capture: data.mosh_capture.clone(),
+                },
+                EditorNodeTemplate::Vhs => dgraph::NodeKind::Vhs {
+                    input: resolve_input(graph, node, "image", id_map),
+                    bleed: data.vhs_bleed,
+                    tracking: data.vhs_tracking,
+                    noise: data.vhs_noise,
+                    wobble: data.vhs_wobble,
+                    fade: data.vhs_fade,
+                    frame: self.timeline_frame(),
+                    seed: data.vhs_seed,
+                },
+                EditorNodeTemplate::ModMix => dgraph::NodeKind::ModMix {
+                    a: resolve_input(graph, node, "a", id_map),
+                    b: resolve_input(graph, node, "b", id_map),
+                    mask: resolve_input(graph, node, "mask", id_map),
+                    modulation: resolve_input(graph, node, "modulation", id_map),
+                    mode: data.modmix_mode,
+                    amount: data.modmix_amount,
+                    invert: data.modmix_invert,
+                },
+                EditorNodeTemplate::SignalMod => dgraph::NodeKind::SignalMod {
+                    a: resolve_input(graph, node, "a", id_map),
+                    b: resolve_input(graph, node, "b", id_map),
+                    modulation: resolve_input(graph, node, "modulation", id_map),
+                    op: data.sig_op,
+                    depth: data.sig_depth,
+                    freq: data.sig_freq,
+                    angle_deg: data.sig_angle,
+                },
+                EditorNodeTemplate::Transfer => dgraph::NodeKind::Transfer {
+                    a: resolve_input(graph, node, "a", id_map),
+                    b: resolve_input(graph, node, "b", id_map),
+                    mode: data.xfer_mode,
+                    amount: data.xfer_amount,
+                    radius: data.xfer_radius,
+                },
                 EditorNodeTemplate::Emboss => dgraph::NodeKind::Emboss {
-                    input: resolve_input(&self.state.graph, node, "image", &id_map),
+                    input: resolve_input(graph, node, "image", id_map),
                     strength: data.sharpen_amount,
                     angle_deg: data.stripes_angle,
-                    mod_strength: resolve_input(&self.state.graph, node, "mod_strength", &id_map),
+                    mod_strength: resolve_input(graph, node, "mod_strength", id_map),
                 },
                 EditorNodeTemplate::PatternPreview => dgraph::NodeKind::PatternPreview {
-                    input: resolve_input(&self.state.graph, node, "pattern", &id_map),
+                    input: resolve_input(graph, node, "pattern", id_map),
                     width: data.gen_width,
                     height: data.gen_height,
                 },
                 EditorNodeTemplate::ImageToPattern => dgraph::NodeKind::ImageToPattern {
-                    input: resolve_input(&self.state.graph, node, "image", &id_map),
+                    input: resolve_input(graph, node, "image", id_map),
                     cells_w: data.pattern_cells_w,
                     cells_h: data.pattern_cells_h,
+                    equalize: data.pattern_equalize,
                 },
                 EditorNodeTemplate::Number => dgraph::NodeKind::Number { value: data.number_value },
                 EditorNodeTemplate::ColorToScalar => dgraph::NodeKind::ColorToScalar {
-                    input: resolve_input(&self.state.graph, node, "color", &id_map),
+                    input: resolve_input(graph, node, "color", id_map),
                 },
                 EditorNodeTemplate::ScalarToColor => dgraph::NodeKind::ScalarToColor {
-                    input: resolve_input(&self.state.graph, node, "value", &id_map),
+                    input: resolve_input(graph, node, "value", id_map),
                 },
+                EditorNodeTemplate::Switch => dgraph::NodeKind::Switch {
+                    a: resolve_input(graph, node, "a", id_map),
+                    b: resolve_input(graph, node, "b", id_map),
+                    use_b: data.switch_use_b,
+                },
+                EditorNodeTemplate::ToneCurve => dgraph::NodeKind::ToneCurve {
+                    input: resolve_input(graph, node, "image", id_map),
+                    points: data.tone_curve_points.clone(),
+                    channel: data.tone_channel,
+                },
+                EditorNodeTemplate::PolarCoords => dgraph::NodeKind::PolarCoords {
+                    input: resolve_input(graph, node, "image", id_map),
+                    to_polar: data.polar_to_polar,
+                    cx: data.warp_cx,
+                    cy: data.warp_cy,
+                },
+                EditorNodeTemplate::Kaleidoscope => dgraph::NodeKind::Kaleidoscope {
+                    input: resolve_input(graph, node, "image", id_map),
+                    segments: data.kaleido_segments,
+                    angle_deg: data.kaleido_angle,
+                    cx: data.warp_cx,
+                    cy: data.warp_cy,
+                },
+                EditorNodeTemplate::Twirl => dgraph::NodeKind::Twirl {
+                    input: resolve_input(graph, node, "image", id_map),
+                    modulation: resolve_input(graph, node, "modulation", id_map),
+                    strength_deg: data.twirl_strength,
+                    radius: data.twirl_radius,
+                    cx: data.warp_cx,
+                    cy: data.warp_cy,
+                },
+                EditorNodeTemplate::TemporalNoise => dgraph::NodeKind::TemporalNoise {
+                    width: data.gen_width,
+                    height: data.gen_height,
+                    scale: data.temporal_scale,
+                    seed: data.temporal_seed,
+                    speed: data.temporal_speed,
+                    time: self.current_time,
+                    pattern: data.temporal_pattern,
+                },
+                EditorNodeTemplate::Feedback => dgraph::NodeKind::Feedback {
+                    input: resolve_input(graph, node, "image", id_map),
+                    prev: data.feedback_prev.clone(),
+                    decay: data.feedback_decay,
+                    mode: data.feedback_mode,
+                },
+                EditorNodeTemplate::Noise => dgraph::NodeKind::Noise {
+                    width: data.gen_width,
+                    height: data.gen_height,
+                    kind: data.noise_kind,
+                    scale: data.noise_scale,
+                    octaves: data.noise_octaves,
+                    seed: data.noise_gen_seed,
+                    speed: data.noise_speed,
+                    time: self.current_time,
+                },
+                EditorNodeTemplate::ColorRamp => dgraph::NodeKind::ColorRamp {
+                    input: resolve_input(graph, node, "image", id_map),
+                    stops: data.ramp_stops.clone(),
+                },
+                EditorNodeTemplate::AudioReactive => dgraph::NodeKind::AudioReactive {
+                    env: data.audio_env.clone().or_else(|| self.soundtrack.as_ref().map(|(_, e)| e.clone())),
+                    band: data.audio_band,
+                    seconds: self.timeline_seconds(
+                        data.audio_env
+                            .as_ref()
+                            .or(self.soundtrack.as_ref().map(|(_, e)| e))
+                            .map(|e| e.duration),
+                    ),
+                    gain: data.audio_gain,
+                    smooth: data.audio_smooth,
+                    floor: data.audio_floor,
+                },
+                EditorNodeTemplate::ApplyLut => dgraph::NodeKind::ApplyLut {
+                    input: resolve_input(graph, node, "image", id_map),
+                    lut: data.lut.clone(),
+                    mix: data.lut_mix,
+                },
+            }
+            }
+    }
+
+    /// The real evaluator, at an integer source-downscale `factor` (`1` =
+    /// full resolution). The interactive preview passes
+    /// `self.preview_downscale` via `reevaluate`; exports and one-shot
+    /// applies (preset apply, project load, GIF frame export) pass `1` so
+    /// what gets saved is always full quality regardless of the live
+    /// preview's speed setting.
+    fn reevaluate_scaled(&mut self, ctx: &egui::Context, downscale: u32) {
+        let Some(active) = self.active_output else {
+            self.result_texture = None;
+            self.last_result = None;
+            return;
+        };
+
+        // Persistent engine: reuse last evaluation's engine (and every
+        // node's cached result) unless the graph's *structure* or a global
+        // setting changed, in which case rebuild from scratch.
+        self.refresh_group_subs();
+        let group_sigs: HashMap<GroupPath, u64> = self.group_subs.iter().map(|(g, (sig, _))| (g.clone(), *sig)).collect();
+        let editor_ids: Vec<ene::NodeId> = self.state.graph.nodes.iter().map(|(id, _)| id).collect();
+        let reusable = self.engine_cache.as_ref().is_some_and(|c| {
+            c.downscale == downscale
+                && c.group_sigs == group_sigs
+                && c.linear == self.linear_dither
+                && c.id_map.len() == editor_ids.len()
+                && editor_ids.iter().all(|id| c.id_map.contains_key(id))
+        });
+        if !reusable {
+            let mut engine = dgraph::Graph::new();
+            let mut id_map: HashMap<ene::NodeId, dgraph::NodeId> = HashMap::new();
+            // Pass 1: allocate an engine node (placeholder kind) for every
+            // editor node, so every InputRef built in pass 2 resolves to a
+            // valid id regardless of node creation order.
+            for &editor_id in &editor_ids {
+                id_map.insert(editor_id, engine.add_node(dgraph::NodeKind::ImageOutput { input: None }));
+            }
+            let mut group_maps: HashMap<GroupPath, HashMap<ene::NodeId, dgraph::NodeId>> = HashMap::new();
+            for (gid, (_, sub)) in self.group_subs.iter() {
+                let m = sub
+                    .graph
+                    .nodes
+                    .iter()
+                    .map(|(sid, _)| (sid, engine.add_node(dgraph::NodeKind::ImageOutput { input: None })))
+                    .collect();
+                group_maps.insert(gid.clone(), m);
+            }
+            self.engine_cache = Some(EngineCache {
+                engine,
+                id_map,
+                lin_map: HashMap::new(),
+                fingerprints: HashMap::new(),
+                downscale,
+                linear: self.linear_dither,
+                group_maps,
+                group_sigs: group_sigs.clone(),
+                group_fps: HashMap::new(),
+                driver_vals: HashMap::new(),
+                mask_map: HashMap::new(),
+            });
+        }
+        let Some(EngineCache {
+            mut engine,
+            id_map,
+            mut lin_map,
+            mut fingerprints,
+            downscale: cache_downscale,
+            linear: cache_linear,
+            group_maps,
+            group_sigs: cache_group_sigs,
+            mut group_fps,
+            mut driver_vals,
+            mut mask_map,
+        }) = self.engine_cache.take()
+        else {
+            return;
+        };
+
+        // Pass 2: fill in each node's real kind, resolving wires via
+        // the editor graph's connection map.
+        for (editor_id, node) in self.state.graph.nodes.iter() {
+            let data = &node.user_data;
+            let fingerprint = self.node_fingerprint(editor_id, &id_map);
+            if fingerprints.get(&editor_id) == Some(&fingerprint) {
+                continue; // unchanged: keep the engine's cached result
+            }
+
+            // A bypassed node is replaced by a passthrough of its primary
+            // input, so downstream nodes see the input image unchanged --
+            // without the user having to unwire anything.
+            let kind = self.build_kind(&self.state.graph, node, &id_map, downscale, None);
+            // A Group node forwards its sub-graph's Group Output.
+            let kind = if data.template == EditorNodeTemplate::Group && !data.bypassed {
+                let out = self.group_output_engine_id(&[editor_id], &group_maps);
+                dgraph::NodeKind::Bypass { input: out.map(dgraph::InputRef::new) }
+            } else {
+                kind
             };
 
+            // Linear-light dithering: splice an sRGB->linear conversion in
+            // front of each black/white dither (see `linear_dither`).
+            let mut kind = kind;
+            if self.linear_dither {
+                if let Some(slot) = kind.binary_dither_input_mut() {
+                    if let Some(orig) = *slot {
+                        // One persistent splice node per dither node (reused
+                        // across evaluations, never piling up).
+                        let lin = match lin_map.get(&editor_id) {
+                            Some(&lin) => {
+                                engine.set_kind(lin, dgraph::NodeKind::Linearize { input: Some(orig) });
+                                lin
+                            }
+                            None => {
+                                let lin = engine.add_node(dgraph::NodeKind::Linearize { input: Some(orig) });
+                                lin_map.insert(editor_id, lin);
+                                lin
+                            }
+                        };
+                        *slot = Some(dgraph::InputRef::new(lin));
+                    }
+                }
+            }
+
             let our_id = id_map[&editor_id];
+            let kind = wrap_effect_mask(&self.state.graph, node, &id_map, kind, our_id, &mut engine, &mut mask_map, downscale);
             engine.set_kind(our_id, kind);
+            fingerprints.insert(editor_id, fingerprint);
+            driver_vals.remove(&editor_id);
+        }
+
+        // Group sub-graphs: (re)build their nodes' kinds when the group's
+        // inputs, knobs or the timeline changed.
+        let paths: Vec<GroupPath> = self.group_subs.keys().cloned().collect();
+        for path in paths {
+            let Some((gsig, sub)) = self.group_subs.get(&path) else { continue };
+            let Some(sub_map) = group_maps.get(&path) else { continue };
+            let Some((&gid, parent)) = path.split_last() else { continue };
+            let (pgraph, pmap): (&EGraph, &HashMap<ene::NodeId, dgraph::NodeId>) = if parent.is_empty() {
+                (&self.state.graph, &id_map)
+            } else {
+                match (self.group_subs.get(parent), group_maps.get(parent)) {
+                    (Some((_, ps)), Some(pm)) => (&ps.graph, pm),
+                    _ => continue,
+                }
+            };
+            let Some(gnode) = pgraph.nodes.get(gid) else { continue };
+            let gctx = GroupCtx {
+                in_a: resolve_input(pgraph, gnode, "in_a", pmap),
+                in_b: resolve_input(pgraph, gnode, "in_b", pmap),
+                knobs: gnode.user_data.group_knobs,
+            };
+            let fp = {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                gsig.hash(&mut h);
+                format!("{:?}{:?}", gctx.in_a, gctx.in_b).hash(&mut h);
+                for k in gctx.knobs {
+                    k.to_bits().hash(&mut h);
+                }
+                self.current_time.to_bits().hash(&mut h);
+                self.timeline_frame().hash(&mut h);
+                self.timeline_override_secs.map(f32::to_bits).hash(&mut h);
+                self.group_state_gen.hash(&mut h);
+                hash_buffer_sig(self.video_current_frame.as_ref(), &mut h);
+                hash_buffer_sig(self.video_current_frame_b.as_ref(), &mut h);
+                h.finish()
+            };
+            if group_fps.get(&path) == Some(&fp) {
+                continue;
+            }
+            for (sid, snode) in sub.graph.nodes.iter() {
+                let Some(&eid) = sub_map.get(&sid) else { continue };
+                let mut kind = self.build_kind(&sub.graph, snode, sub_map, downscale, Some(&gctx));
+                if snode.user_data.template == EditorNodeTemplate::Group && !snode.user_data.bypassed {
+                    let mut child = path.clone();
+                    child.push(sid);
+                    kind = dgraph::NodeKind::Bypass {
+                        input: self.group_output_engine_id(&child, &group_maps).map(dgraph::InputRef::new),
+                    };
+                }
+                let kind = wrap_effect_mask(&sub.graph, snode, sub_map, kind, eid, &mut engine, &mut mask_map, downscale);
+                engine.set_kind(eid, kind);
+            }
+            group_fps.insert(path, fp);
+        }
+
+        // Parameter drivers: evaluate each source, write the mapped value
+        // into a copy of the node's settings and rebuild just that node
+        // (skipped when the values didn't change).
+        let uid_to_editor: HashMap<u64, ene::NodeId> =
+            self.state.graph.nodes.iter().map(|(id, n)| (n.user_data.uid, id)).collect();
+        let driver_gpu: Option<&dyn dgraph::GpuAccelerator> = if self.gpu_enabled {
+            self.gpu.as_ref().map(|g| g as &dyn dgraph::GpuAccelerator)
+        } else {
+            None
+        };
+        for (editor_id, node) in self.state.graph.nodes.iter() {
+            let data = &node.user_data;
+            if data.drivers.is_empty() || data.bypassed {
+                continue;
+            }
+            let mut values: Vec<(usize, f32)> = Vec::new();
+            for (k, drv) in data.drivers.iter().enumerate() {
+                if !drv.keys.is_empty() {
+                    values.push((k, interp_keys(&drv.keys, self.current_time, drv.ease)));
+                    continue;
+                }
+                let Some(src) = uid_to_editor.get(&drv.source_uid) else { continue };
+                if *src == editor_id {
+                    continue;
+                }
+                let Some(&eid) = id_map.get(src) else { continue };
+                let v = match engine.evaluate_with_gpu(eid, driver_gpu) {
+                    Ok(dgraph::Value::Modulation(m)) if !m.data.is_empty() => m.data.iter().sum::<f32>() / m.data.len() as f32,
+                    Ok(dgraph::Value::Scalar(x)) => x,
+                    _ => continue,
+                };
+                values.push((k, drv.min + (drv.max - drv.min) * v.clamp(0.0, 1.0)));
+            }
+            let sig: Vec<u32> = values.iter().map(|(_, v)| v.to_bits()).collect();
+            if driver_vals.get(&editor_id) == Some(&sig) {
+                continue;
+            }
+            let mut d2 = data.clone();
+            for (k, v) in &values {
+                set_driver_field(&mut d2, &data.drivers[*k].field, *v);
+            }
+            let mut kind = self.build_kind_with(&self.state.graph, node, &d2, &id_map, downscale, None);
+            if self.linear_dither {
+                if let Some(slot) = kind.binary_dither_input_mut() {
+                    if let (Some(orig), Some(&lin)) = (*slot, lin_map.get(&editor_id)) {
+                        engine.set_kind(lin, dgraph::NodeKind::Linearize { input: Some(orig) });
+                        *slot = Some(dgraph::InputRef::new(lin));
+                    }
+                }
+            }
+            let our_id = id_map[&editor_id];
+            let kind = wrap_effect_mask(&self.state.graph, node, &id_map, kind, our_id, &mut engine, &mut mask_map, downscale);
+            engine.set_kind(our_id, kind);
+            driver_vals.insert(editor_id, sig);
         }
 
         let Some(&our_active_id) = id_map.get(&active) else {
             self.status = "Active output node no longer exists.".to_owned();
             self.result_texture = None;
             self.last_result = None;
+            self.engine_cache = Some(EngineCache {
+                engine,
+                id_map,
+                lin_map,
+                fingerprints,
+                downscale: cache_downscale,
+                linear: cache_linear,
+                group_maps,
+                group_sigs: cache_group_sigs,
+                group_fps,
+                driver_vals,
+                mask_map,
+            });
             return;
         };
 
-        let gpu_ref: Option<&dyn dgraph::GpuAccelerator> = if self.gpu_enabled {
-            self.gpu.as_ref().map(|g| g as &dyn dgraph::GpuAccelerator)
-        } else {
-            None
-        };
-        match engine.evaluate_with_gpu(our_active_id, gpu_ref) {
+        let gpu_ref = driver_gpu;
+        let eval_start = std::time::Instant::now();
+        let eval_result = engine.evaluate_with_gpu(our_active_id, gpu_ref);
+        self.last_eval_ms = eval_start.elapsed().as_secs_f32() * 1000.0;
+        match eval_result {
             Ok(dgraph::Value::Image(buffer)) => {
-                let image = egui::ColorImage::from_rgba_unmultiplied(
-                    [buffer.width as usize, buffer.height as usize],
-                    &buffer.pixels,
-                );
-                self.result_texture =
-                    Some(ctx.load_texture("node_editor_preview", image, egui::TextureOptions::LINEAR));
+                // Background renders never show this screen: skip the
+                // preview texture (a full-size copy + upload per frame).
+                if !self.headless {
+                    let wiped = self.compare_composite(&mut engine, &id_map, &buffer, gpu_ref, active);
+                    let tex_buf = crate::app::clamp_texture_buffer(wiped.as_ref().unwrap_or(&*buffer));
+                    let image = egui::ColorImage::from_rgba_unmultiplied(
+                        [tex_buf.width as usize, tex_buf.height as usize],
+                        &tex_buf.pixels,
+                    );
+                    drop(tex_buf);
+                    self.result_texture =
+                        Some(ctx.load_texture("node_editor_preview", image, egui::TextureOptions::LINEAR));
+                }
                 self.last_result = Some(buffer);
+                self.result_generation = self.result_generation.wrapping_add(1);
                 self.status = "Preview updated.".to_owned();
             }
             Ok(other) => {
@@ -6026,6 +15893,70 @@ impl NodeEditorScreen {
                 self.result_texture = None;
                 self.last_result = None;
             }
+        }
+
+        // Node thumbnails + output info (not during playback / headless).
+        if !self.headless && !self.in_play_advance {
+            self.node_info.clear();
+            if !self.node_thumbs_on {
+                self.node_thumb_tex.clear();
+                self.node_thumb_src.clear();
+            }
+            let ids: Vec<(ene::NodeId, dgraph::NodeId)> = id_map.iter().map(|(a, b)| (*a, *b)).collect();
+            for (eid, gid) in ids {
+                match engine.cached(gid) {
+                    Some(dgraph::Value::Image(b)) => {
+                        self.node_info.insert(eid, format!("out: {} x {}", b.width, b.height));
+                        let ptr = std::sync::Arc::as_ptr(b) as usize;
+                        if self.node_thumbs_on && self.node_thumb_src.get(&eid) != Some(&ptr) {
+                            let f = (b.width.max(b.height) / 120).max(1);
+                            let small = if f > 1 { dither_core::resize::downscale_box(b, f) } else { Buffer::clone(b) };
+                            let img = egui::ColorImage::from_rgba_unmultiplied([small.width as usize, small.height as usize], &small.pixels);
+                            match self.node_thumb_tex.get_mut(&eid) {
+                                Some(tex) => tex.set(img, egui::TextureOptions::NEAREST),
+                                None => {
+                                    let tex = ctx.load_texture(format!("node_thumb_{eid:?}"), img, egui::TextureOptions::NEAREST);
+                                    self.node_thumb_tex.insert(eid, tex);
+                                }
+                            }
+                            self.node_thumb_src.insert(eid, ptr);
+                        }
+                    }
+                    Some(dgraph::Value::Modulation(m)) if !m.data.is_empty() => {
+                        let mean = m.data.iter().sum::<f32>() / m.data.len() as f32;
+                        self.node_info.insert(eid, format!("value {mean:.2}"));
+                    }
+                    Some(dgraph::Value::Palette(pal)) => {
+                        self.node_info.insert(eid, format!("{} colours", pal.len()));
+                    }
+                    Some(dgraph::Value::Scalar(x)) => {
+                        self.node_info.insert(eid, format!("value {x:.2}"));
+                    }
+                    _ => {}
+                }
+            }
+            let graph = &self.state.graph;
+            self.node_thumb_tex.retain(|k, _| graph.nodes.get(*k).is_some());
+            self.node_thumb_src.retain(|k, _| graph.nodes.get(*k).is_some());
+        }
+
+        // Feedback capture: on timeline-advancing evals only, store each
+        // Feedback node's just-computed output as next frame's `prev`, so
+        // trails accumulate frame-by-frame. `engine.cached` has the value
+        // for any node upstream of the active output.
+        if self.advance_feedback {
+            capture_stateful(&mut self.state.graph, &id_map, &engine);
+            let mut any_group = false;
+            for (path, (_, sub)) in self.group_subs.iter_mut() {
+                if let Some(m) = group_maps.get(path) {
+                    capture_stateful(&mut sub.graph, m, &engine);
+                    any_group = true;
+                }
+            }
+            if any_group {
+                self.group_state_gen = self.group_state_gen.wrapping_add(1);
+            }
+            self.advance_feedback = false;
         }
 
         // Refresh every Monitor node's min/max readout from whatever
@@ -6053,6 +15984,20 @@ impl NodeEditorScreen {
                 _ => None,
             };
         }
+
+        self.engine_cache = Some(EngineCache {
+            engine,
+            id_map,
+            lin_map,
+            fingerprints,
+            downscale: cache_downscale,
+            linear: cache_linear,
+            group_maps,
+            group_sigs: cache_group_sigs,
+            group_fps,
+            driver_vals,
+            mask_map,
+        });
     }
 }
 
@@ -6208,6 +16153,399 @@ fn resolve_input(
 /// clear which dot drives which knob. Collapsing is guarded in the
 /// handler: if any modulation port is wired it refuses and asks you to
 /// disconnect first, so this can never silently drop a live connection.
+/// Interactive keyframe-curve editor for the Curve node. `points` are
+/// `(time, value)` pairs in `[0,1]`. Drag a point to reshape it;
+/// double-click empty space to add one; "Reset" restores a straight
+/// ramp. The first/last points keep their time pinned at 0 and 1 so the
+/// curve always spans the whole video. Returns `true` if anything
+/// changed. Kept intentionally simple (line-segment drawing only, no
+/// version-fragile rounded-rect stroking) to stay portable across egui
+/// point releases.
+/// Returns `(changed, commit)`: `changed` means the points were edited
+/// (redraw/store them), `commit` means the edit is final and the graph
+/// should reevaluate now. During a drag, `changed` is true every frame
+/// but `commit` is false until the pointer is released.
+/// Load a LUT from a `.cube` file or a Hald CLUT image. Parsed tables are
+/// cached by path so undo/redo/project reloads don't re-parse big files;
+/// `refresh` forces a re-read (the explicit "Load LUT..." button, in case
+/// the file changed on disk).
+fn load_lut_file(path: &std::path::Path, refresh: bool) -> Result<std::sync::Arc<dither_core::dither::lut::Lut>, String> {
+    use std::sync::{Arc, Mutex, OnceLock};
+    type Cache = Mutex<HashMap<PathBuf, Arc<dither_core::dither::lut::Lut>>>;
+    static CACHE: OnceLock<Cache> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if !refresh {
+        if let Some(hit) = cache.lock().ok().and_then(|c| c.get(path).cloned()) {
+            return Ok(hit);
+        }
+    }
+    let is_cube = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("cube"))
+        .unwrap_or(false);
+    let table = if is_cube {
+        let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+        dither_core::dither::lut::parse_cube(&text)?
+    } else {
+        let img = image::open(path).map_err(|e| e.to_string())?;
+        dither_core::dither::lut::hald_to_lut(&Buffer::from_dynamic_image(&img))?
+    };
+    let table = Arc::new(table);
+    if let Ok(mut c) = cache.lock() {
+        c.insert(path.to_path_buf(), table.clone());
+    }
+    Ok(table)
+}
+
+/// Decode (via ffmpeg) and analyze an audio file into envelopes, cached by
+/// path like LUTs so undo/redo and project reloads don't re-decode.
+fn load_audio_envelope(
+    path: &std::path::Path,
+    refresh: bool,
+) -> Result<std::sync::Arc<dither_core::dither::audio::AudioEnvelope>, String> {
+    use std::sync::{Arc, Mutex, OnceLock};
+    type Cache = Mutex<HashMap<PathBuf, Arc<dither_core::dither::audio::AudioEnvelope>>>;
+    static CACHE: OnceLock<Cache> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if !refresh {
+        if let Some(hit) = cache.lock().ok().and_then(|c| c.get(path).cloned()) {
+            return Ok(hit);
+        }
+    }
+    const SAMPLE_RATE: u32 = 22_050;
+    let samples = crate::video::decode_audio_mono(path, SAMPLE_RATE)?;
+    let env = Arc::new(dither_core::dither::audio::analyze(&samples, SAMPLE_RATE));
+    if let Ok(mut c) = cache.lock() {
+        c.insert(path.to_path_buf(), env.clone());
+    }
+    Ok(env)
+}
+
+/// The Color Ramp node's starting gradient: black -> hot magenta ->
+/// pale cyan (a neon look that suits glowing dithers).
+fn default_ramp_stops() -> Vec<(f32, [f32; 4])> {
+    vec![
+        (0.0, [0.0, 0.0, 0.0, 1.0]),
+        (0.55, [0.85, 0.15, 0.6, 1.0]),
+        (1.0, [0.6, 1.0, 1.0, 1.0]),
+    ]
+}
+
+/// One-click gradient presets for the Color Ramp editor.
+fn ramp_preset(name: &str) -> Vec<(f32, [f32; 4])> {
+    match name {
+        "Fire" => vec![
+            (0.0, [0.0, 0.0, 0.0, 1.0]),
+            (0.35, [0.6, 0.05, 0.0, 1.0]),
+            (0.7, [1.0, 0.55, 0.0, 1.0]),
+            (1.0, [1.0, 1.0, 0.75, 1.0]),
+        ],
+        "Ice" => vec![
+            (0.0, [0.0, 0.02, 0.08, 1.0]),
+            (0.5, [0.1, 0.35, 0.75, 1.0]),
+            (1.0, [0.9, 0.98, 1.0, 1.0]),
+        ],
+        "Sepia" => vec![(0.0, [0.12, 0.07, 0.03, 1.0]), (1.0, [0.98, 0.9, 0.74, 1.0])],
+        "Game Boy" => vec![
+            (0.0, [0.06, 0.22, 0.06, 1.0]),
+            (0.33, [0.19, 0.38, 0.19, 1.0]),
+            (0.66, [0.55, 0.67, 0.06, 1.0]),
+            (1.0, [0.61, 0.74, 0.06, 1.0]),
+        ],
+        "B&W" => vec![(0.0, [0.0, 0.0, 0.0, 1.0]), (1.0, [1.0, 1.0, 1.0, 1.0])],
+        _ => default_ramp_stops(),
+    }
+}
+
+/// Multi-stop gradient editor: a painted ramp bar with a draggable dot
+/// per stop underneath. Click the bar to add a stop (it takes the color
+/// already there), drag dots to move them, click a dot to select it and
+/// recolor/reposition/remove it below. Returns `(changed, commit)` with
+/// the same semantics as `curve_editor_ui`: during a drag the stops are
+/// stored live but the graph only re-evaluates on release.
+fn gradient_editor_ui(ui: &mut egui::Ui, stops: &mut Vec<(f32, [f32; 4])>) -> (bool, bool) {
+    use dither_core::dither::effects::{ramp_sample, sorted_stops};
+    let mut changed = false;
+    let mut commit = false;
+    if stops.len() < 2 {
+        *stops = default_ramp_stops();
+        changed = true;
+        commit = true;
+    }
+
+    let zf = node_zoom(ui);
+    let width = 220.0_f32 * zf;
+    let bar_h = 22.0_f32 * zf;
+    let handle_h = 14.0_f32 * zf;
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, bar_h + handle_h), egui::Sense::click_and_drag());
+    let bar = egui::Rect::from_min_size(rect.min, egui::vec2(width, bar_h));
+    let painter = ui.painter_at(rect);
+    let handle_pos = |p: f32| egui::pos2(bar.left() + p.clamp(0.0, 1.0) * width, bar.bottom() + handle_h * 0.5);
+
+    let sel_id = response.id.with("ramp_sel");
+    let drag_id = response.id.with("ramp_drag");
+    let mut selected: usize = ui
+        .memory(|m| m.data.get_temp::<usize>(sel_id))
+        .unwrap_or(0)
+        .min(stops.len() - 1);
+
+    let pointer = response.interact_pointer_pos();
+    if response.drag_started() || response.clicked() {
+        if let Some(p) = pointer {
+            let mut best: Option<usize> = None;
+            let mut best_d = f32::MAX;
+            for (i, (pos, _)) in stops.iter().enumerate() {
+                let d = (handle_pos(*pos).x - p.x).abs();
+                if d < best_d {
+                    best_d = d;
+                    best = Some(i);
+                }
+            }
+            let near_handle = best_d <= 8.0 && p.y >= bar.bottom() - 2.0;
+            if let (true, Some(i)) = (near_handle, best) {
+                selected = i;
+                if response.drag_started() {
+                    ui.memory_mut(|m| m.data.insert_temp(drag_id, Some(i)));
+                }
+            } else if response.clicked() && bar.contains(p) {
+                let t = ((p.x - bar.left()) / width).clamp(0.0, 1.0);
+                let c = ramp_sample(&sorted_stops(stops), t);
+                stops.push((t, c));
+                selected = stops.len() - 1;
+                changed = true;
+                commit = true;
+            }
+        }
+    }
+    if response.dragged() {
+        let grabbed: Option<usize> = ui.memory(|m| m.data.get_temp::<Option<usize>>(drag_id)).flatten();
+        if let (Some(i), Some(p)) = (grabbed, pointer) {
+            if i < stops.len() {
+                stops[i].0 = ((p.x - bar.left()) / width).clamp(0.0, 1.0);
+                changed = true;
+            }
+        }
+    }
+    if response.drag_stopped() {
+        ui.memory_mut(|m| m.data.remove::<Option<usize>>(drag_id));
+        changed = true;
+        commit = true;
+    }
+
+    // Paint the ramp (from the up-to-date stops) and the handles.
+    let sorted = sorted_stops(stops);
+    let slices = 64;
+    for i in 0..slices {
+        let t0 = i as f32 / slices as f32;
+        let t1 = (i + 1) as f32 / slices as f32;
+        let c = ramp_sample(&sorted, (t0 + t1) * 0.5);
+        let r = egui::Rect::from_min_max(
+            egui::pos2(bar.left() + t0 * width, bar.top()),
+            egui::pos2(bar.left() + t1 * width + 0.5, bar.bottom()),
+        );
+        painter.rect_filled(r, egui::CornerRadius::same(0), to_color32(c));
+    }
+    for (i, (pos, col)) in stops.iter().enumerate() {
+        let stroke = if i == selected {
+            egui::Stroke::new(2.0_f32, egui::Color32::WHITE)
+        } else {
+            egui::Stroke::new(1.0_f32, egui::Color32::from_gray(120))
+        };
+        painter.circle(handle_pos(*pos), 5.0, to_color32(*col), stroke);
+    }
+
+    // Selected-stop controls.
+    let mut remove = false;
+    ui.horizontal(|ui| {
+        let mut rgba = to_color32(stops[selected].1);
+        if ui.color_edit_button_srgba(&mut rgba).changed() {
+            stops[selected].1 = from_color32(rgba);
+            changed = true;
+            commit = true;
+        }
+        let mut p = stops[selected].0;
+        if ui
+            .add(egui::DragValue::new(&mut p).speed(0.005).range(0.0..=1.0).prefix("pos "))
+            .changed()
+        {
+            stops[selected].0 = p;
+            changed = true;
+            commit = true;
+        }
+        if stops.len() > 2 && ui.small_button("Remove").clicked() {
+            remove = true;
+        }
+    });
+    if remove {
+        stops.remove(selected);
+        selected = selected.saturating_sub(1);
+        changed = true;
+        commit = true;
+    }
+    ui.horizontal_wrapped(|ui| {
+        if ui.small_button("Reverse").clicked() {
+            for st in stops.iter_mut() {
+                st.0 = 1.0 - st.0;
+            }
+            changed = true;
+            commit = true;
+        }
+        for name in ["Neon", "Fire", "Ice", "Sepia", "Game Boy", "B&W"] {
+            if ui.small_button(name).clicked() {
+                *stops = ramp_preset(name);
+                selected = 0;
+                changed = true;
+                commit = true;
+            }
+        }
+    });
+    ui.label(egui::RichText::new("click bar to add · drag dots · click a dot to edit").small().weak());
+    let selected = selected.min(stops.len().saturating_sub(1));
+    ui.memory_mut(|m| m.data.insert_temp(sel_id, selected));
+
+    (changed, commit)
+}
+
+fn curve_editor_ui(ui: &mut egui::Ui, points: &mut Vec<(f32, f32)>) -> (bool, bool) {
+    let mut changed = false;
+    if points.len() < 2 {
+        *points = vec![(0.0, 0.0), (1.0, 1.0)];
+        changed = true;
+    }
+    points.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(220.0, 120.0) * node_zoom(ui), egui::Sense::click_and_drag());
+    let painter = ui.painter_at(rect);
+    let border = egui::Color32::from_gray(70);
+    painter.rect_filled(rect, egui::CornerRadius::same(2), egui::Color32::from_gray(24));
+    // Border as four line segments (avoids rect_stroke's StrokeKind arg,
+    // which differs across egui versions).
+    let corners = [rect.left_top(), rect.right_top(), rect.right_bottom(), rect.left_bottom()];
+    for i in 0..4 {
+        painter.line_segment([corners[i], corners[(i + 1) % 4]], egui::Stroke::new(1.0_f32, border));
+    }
+    // Grid.
+    for i in 1..4 {
+        let f = i as f32 / 4.0;
+        let x = rect.left() + f * rect.width();
+        let y = rect.top() + f * rect.height();
+        painter.line_segment(
+            [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
+            egui::Stroke::new(0.5_f32, egui::Color32::from_gray(45)),
+        );
+        painter.line_segment(
+            [egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)],
+            egui::Stroke::new(0.5_f32, egui::Color32::from_gray(45)),
+        );
+    }
+
+    let to_screen = |t: f32, v: f32| {
+        egui::pos2(
+            rect.left() + t.clamp(0.0, 1.0) * rect.width(),
+            rect.bottom() - v.clamp(0.0, 1.0) * rect.height(),
+        )
+    };
+    let to_norm = |p: egui::Pos2| {
+        (
+            ((p.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0),
+            ((rect.bottom() - p.y) / rect.height().max(1.0)).clamp(0.0, 1.0),
+        )
+    };
+
+    // Which point is being dragged is locked in at drag-start and kept
+    // for the whole gesture (stored in egui memory keyed by this widget's
+    // id). Re-picking the nearest point every frame is what made dragging
+    // feel like it "let go" -- once the reevaluate lagged a frame, the
+    // pointer could be closer to a different point (or beyond the 24px
+    // threshold) and the grab was lost. `commit` stays false during the
+    // drag so we don't run a full graph reevaluation on every sub-pixel
+    // move (the real cause of the freezing); it flips true once, on
+    // release, so the effect updates exactly once when you let go.
+    let drag_id = response.id.with("curve_drag");
+    let mut commit = false;
+
+    if response.drag_started() {
+        if let Some(pos) = response.interact_pointer_pos() {
+            let mut nearest = 0usize;
+            let mut best = f32::INFINITY;
+            for (i, &(t, v)) in points.iter().enumerate() {
+                let d = to_screen(t, v).distance(pos);
+                if d < best {
+                    best = d;
+                    nearest = i;
+                }
+            }
+            let grabbed = if best < 24.0 { Some(nearest) } else { None };
+            ui.memory_mut(|m| m.data.insert_temp(drag_id, grabbed));
+        }
+    }
+
+    if response.dragged() {
+        let grabbed: Option<usize> = ui.memory(|m| m.data.get_temp::<Option<usize>>(drag_id)).flatten();
+        if let (Some(idx), Some(pos)) = (grabbed, response.interact_pointer_pos()) {
+            if idx < points.len() {
+                let (nt, nv) = to_norm(pos);
+                let last = points.len() - 1;
+                let t = if idx == 0 {
+                    0.0
+                } else if idx == last {
+                    1.0
+                } else {
+                    nt
+                };
+                points[idx] = (t, nv);
+                changed = true;
+            }
+        }
+    }
+
+    if response.drag_stopped() {
+        ui.memory_mut(|m| m.data.remove::<Option<usize>>(drag_id));
+        // One final commit so the graph reevaluates once, at the end.
+        changed = true;
+        commit = true;
+    }
+
+    // Double-click empty space to add a point.
+    if response.double_clicked() {
+        if let Some(pos) = response.interact_pointer_pos() {
+            let (t, v) = to_norm(pos);
+            points.push((t.clamp(0.01, 0.99), v));
+            changed = true;
+            commit = true;
+        }
+    }
+    if changed {
+        points.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    }
+
+    // Curve line + point handles.
+    let screen: Vec<egui::Pos2> = points.iter().map(|&(t, v)| to_screen(t, v)).collect();
+    for w in screen.windows(2) {
+        painter.line_segment([w[0], w[1]], egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(120, 200, 255)));
+    }
+    for sp in &screen {
+        painter.circle_filled(*sp, 3.5, egui::Color32::from_rgb(255, 220, 120));
+    }
+
+    ui.horizontal(|ui| {
+        if ui.small_button("Reset").clicked() {
+            *points = vec![(0.0, 0.0), (1.0, 1.0)];
+            changed = true;
+            commit = true;
+        }
+        ui.label(egui::RichText::new("drag points · double-click to add").small().weak());
+    });
+
+    // Any first-frame normalization (points < 2) should commit too.
+    if changed && !response.dragged() {
+        commit = true;
+    }
+
+    (changed, commit)
+}
+
 fn modulation_drawer_ui(
     show: bool,
     ui: &mut egui::Ui,
@@ -6395,7 +16733,7 @@ fn node_mockup_card(ui: &mut egui::Ui, template: EditorNodeTemplate, inputs: &[&
     response.on_hover_text(template.description());
 }
 
-fn fit_within(size: egui::Vec2, bounds: egui::Vec2) -> egui::Vec2 {
+pub(crate) fn fit_within(size: egui::Vec2, bounds: egui::Vec2) -> egui::Vec2 {
     if size.x <= 0.0 || size.y <= 0.0 || bounds.x <= 0.0 || bounds.y <= 0.0 {
         return size;
     }

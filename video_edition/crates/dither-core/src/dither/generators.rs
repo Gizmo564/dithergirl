@@ -3,8 +3,10 @@
 //! testing a chain in isolation or as a compositing layer (e.g.
 //! Checkerboard fed into `Composite` in Multiply mode).
 
+use crate::dither::filters::par_build;
 use crate::Buffer;
 
+#[allow(dead_code)]
 fn set_px(buf: &mut Buffer, x: u32, y: u32, c: [f32; 4]) {
     let o = ((y * buf.width + x) * 4) as usize;
     buf.pixels[o] = (c[0].clamp(0.0, 1.0) * 255.0).round() as u8;
@@ -17,27 +19,14 @@ fn set_px(buf: &mut Buffer, x: u32, y: u32, c: [f32; 4]) {
 /// colors.
 pub fn checkerboard(width: u32, height: u32, cell_size: u32, color_a: [f32; 4], color_b: [f32; 4]) -> Buffer {
     let cell = cell_size.max(1);
-    let mut out = Buffer::new(width, height);
-    for y in 0..height {
-        for x in 0..width {
-            let checker = ((x / cell) + (y / cell)) % 2 == 0;
-            set_px(&mut out, x, y, if checker { color_a } else { color_b });
-        }
-    }
-    out
+    par_build(width, height, |x, y| if ((x / cell) + (y / cell)) % 2 == 0 { color_a } else { color_b })
 }
 
 /// A single flat color filling the whole canvas -- the Color -> Image
 /// conversion's building block (also handy standalone, e.g. as a
 /// Composite layer).
 pub fn solid_fill(width: u32, height: u32, color: [f32; 4]) -> Buffer {
-    let mut out = Buffer::new(width, height);
-    for y in 0..height {
-        for x in 0..width {
-            set_px(&mut out, x, y, color);
-        }
-    }
-    out
+    par_build(width, height, |_, _| color)
 }
 
 /// Signed distance from `pos` (assumed in `[0, period)`) to the nearest
@@ -68,6 +57,7 @@ fn signed_dist_to_band(pos: f32, band: f32, period: f32) -> f32 {
 /// `softness` (in pixels, `0.0` for a pure hard edge) anti-aliases each
 /// bar edge over that many pixels, which matters mainly at non-0/90
 /// angles where a hard per-pixel step would otherwise stair-step.
+#[allow(clippy::too_many_arguments)]
 pub fn bars(
     width: u32,
     height: u32,
@@ -78,49 +68,41 @@ pub fn bars(
     color_a: [f32; 4],
     color_b: [f32; 4],
 ) -> Buffer {
-    let mut out = Buffer::new(width, height);
     let angle = angle_deg.to_radians();
     let (dx, dy) = (angle.cos(), angle.sin());
     let period = spacing.max(1) as f32;
     let band = (thickness.max(1) as f32).min(period);
     let soft = softness.max(0.0);
-    for y in 0..height {
-        for x in 0..width {
-            let proj = x as f32 * dx + y as f32 * dy;
-            let pos = proj.rem_euclid(period);
-            let cov = if soft <= 0.0 {
-                if pos < band {
-                    1.0
-                } else {
-                    0.0
-                }
+    par_build(width, height, |x, y| {
+        let proj = x as f32 * dx + y as f32 * dy;
+        let pos = proj.rem_euclid(period);
+        let cov = if soft <= 0.0 {
+            if pos < band {
+                1.0
             } else {
-                let d = signed_dist_to_band(pos, band, period);
-                (d / soft * 0.5 + 0.5).clamp(0.0, 1.0)
-            };
-            let mut c = [0.0f32; 4];
-            for i in 0..4 {
-                c[i] = color_b[i] + (color_a[i] - color_b[i]) * cov;
+                0.0
             }
-            set_px(&mut out, x, y, c);
+        } else {
+            let d = signed_dist_to_band(pos, band, period);
+            (d / soft * 0.5 + 0.5).clamp(0.0, 1.0)
+        };
+        let mut c = [0.0f32; 4];
+        for i in 0..4 {
+            c[i] = color_b[i] + (color_a[i] - color_b[i]) * cov;
         }
-    }
-    out
+        c
+    })
 }
 
 /// A linear gradient between two colors, either horizontal or vertical.
 pub fn gradient(width: u32, height: u32, vertical: bool, color_a: [f32; 4], color_b: [f32; 4]) -> Buffer {
-    let mut out = Buffer::new(width, height);
     let denom = if vertical { (height.max(2) - 1) as f32 } else { (width.max(2) - 1) as f32 };
-    for y in 0..height {
-        for x in 0..width {
-            let t = if vertical { y as f32 / denom } else { x as f32 / denom };
-            let mut c = [0.0f32; 4];
-            for i in 0..4 {
-                c[i] = color_a[i] + (color_b[i] - color_a[i]) * t;
-            }
-            set_px(&mut out, x, y, c);
+    par_build(width, height, |x, y| {
+        let t = if vertical { y as f32 / denom } else { x as f32 / denom };
+        let mut c = [0.0f32; 4];
+        for i in 0..4 {
+            c[i] = color_a[i] + (color_b[i] - color_a[i]) * t;
         }
-    }
-    out
+        c
+    })
 }

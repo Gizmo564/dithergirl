@@ -5,11 +5,11 @@ members = [
     "crates/dither-graph",
     "crates/dither-app",
 ]
-# Note: `crates/dither-video` (the old standalone CLI) has been folded
-# into the desktop app -- video load/scrub/render now lives in the app's
-# UI (see `dither-app/src/video.rs` and the Video panel). The old crate
-# dir is left out of the build; it's superseded and can be deleted.
-exclude = ["crates/dither-video"]
+
+# Image code is unusably slow unoptimised; optimise dependencies even in
+# debug builds so `cargo run` is responsive while staying quick to rebuild.
+[profile.dev.package."*"]
+opt-level = 2
 
 [profile.release]
 opt-level = 3

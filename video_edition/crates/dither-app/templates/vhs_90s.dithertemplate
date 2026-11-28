@@ -1,0 +1,79 @@
+{
+  "name": "90s VHS",
+  "description": "Tape bleed, tracking wobble, scanlines and a little colour fringing.",
+  "tags": [
+    "video",
+    "analog"
+  ],
+  "graph": {
+    "nodes": [
+      {
+        "id": 0,
+        "template": "ImageInput",
+        "x": 40,
+        "y": 160
+      },
+      {
+        "id": 1,
+        "template": "Vhs",
+        "x": 290,
+        "y": 160,
+        "vhs_bleed": 5.0,
+        "vhs_tracking": 0.25,
+        "vhs_noise": 0.3,
+        "vhs_wobble": 0.5,
+        "vhs_fade": 0.35
+      },
+      {
+        "id": 2,
+        "template": "ChromaticAberration",
+        "x": 540,
+        "y": 160,
+        "chroma_amount": 2.0
+      },
+      {
+        "id": 3,
+        "template": "Scanlines",
+        "x": 790,
+        "y": 160,
+        "scanline_spacing": 3,
+        "scanline_thickness": 1,
+        "scanline_strength": 0.25
+      },
+      {
+        "id": 4,
+        "template": "ImageOutput",
+        "x": 1040,
+        "y": 160
+      }
+    ],
+    "connections": [
+      {
+        "from_node": 0,
+        "from_port": "image",
+        "to_node": 1,
+        "to_port": "image"
+      },
+      {
+        "from_node": 1,
+        "from_port": "image",
+        "to_node": 2,
+        "to_port": "image"
+      },
+      {
+        "from_node": 2,
+        "from_port": "image",
+        "to_node": 3,
+        "to_port": "image"
+      },
+      {
+        "from_node": 3,
+        "from_port": "image",
+        "to_node": 4,
+        "to_port": "image"
+      }
+    ],
+    "active_output": 4,
+    "linear_dither": false
+  }
+}

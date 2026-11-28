@@ -2,11 +2,14 @@ use dither_core::dither::composite::CompositeMode;
 use dither_core::dither::error_diffusion::{self, Kernel};
 use dither_core::dither::expr::CompiledExpr;
 use dither_core::dither::filters::FlipRotateMode;
-use dither_core::dither::{color, composite, expr, filters, generators, glitch, halftone, ordered, palette, patterns, quantize, random, sensors, wave};
+use dither_core::dither::{audio, color, composite, crossmod, effects, fx, signals, tape, expr, filters, generators, glitch, halftone, lut, ordered, palette, patterns, quantize, random, sensors, wave};
 use dither_core::{resize, Buffer};
+use rayon::prelude::*;
 
 use crate::graph::InputRef;
-use crate::value::{ModulationMap, PatternMatrix, Value};
+use std::sync::Arc;
+
+use crate::value::{ImageRef, ModulationMap, PatternMatrix, Value};
 
 #[derive(Debug)]
 pub enum NodeError {
@@ -16,6 +19,9 @@ pub enum NodeError {
     /// unknown variable/function -- carries `expr::ExprError`'s message
     /// so the graph's error status can show it directly.
     Expression(String),
+    /// The node's code panicked (a bug); caught so one bad node can't
+    /// close the app. Carries the panic message.
+    Crashed(String),
 }
 
 /// The 5 wire data types, mirrored one-for-one from the editor's own
@@ -51,7 +57,7 @@ pub enum ConvertKind {
 /// makes wiring more elaborate graphs practical to build.
 pub enum NodeKind {
     /// Source node: wraps an already-loaded image. No inputs.
-    ImageInput { image: Buffer },
+    ImageInput { image: ImageRef },
 
     /// Image -> Image. Replaces every pixel with its luminance
     /// (still RGB, just desaturated) using the same Rec. 601 weights
@@ -86,6 +92,7 @@ pub enum NodeKind {
     ErrorDiffusion {
         input: Option<InputRef>,
         kernel: Kernel,
+        serpentine: bool,
     },
 
     /// Image -> Image. Per-pixel white-noise threshold.
@@ -112,13 +119,21 @@ pub enum NodeKind {
     /// `UpscaleNearest` around a dither node, this is what makes a dither
     /// pattern read as coarser/larger on a high-resolution image -- the
     /// dither algorithm runs on fewer, larger source samples.
-    Downscale { input: Option<InputRef>, factor: u32 },
+    Downscale {
+        input: Option<InputRef>,
+        factor: u32,
+        mod_factor: Option<InputRef>,
+    },
 
     /// Image -> Image. Grows by an integer `factor` using nearest-
     /// neighbor sampling, i.e. blockily, with no smoothing (see
     /// `dither_core::resize::upscale_nearest`) -- smoothing would erase
     /// the dither pattern `Downscale` was used to coarsen.
-    UpscaleNearest { input: Option<InputRef>, factor: u32 },
+    UpscaleNearest {
+        input: Option<InputRef>,
+        factor: u32,
+        mod_factor: Option<InputRef>,
+    },
 
     /// (Image, Image, [Scalar]) -> Image. Linearly cross-fades two
     /// images by `mix` (`0.0` = all `a`, `1.0` = all `b`). The first
@@ -143,6 +158,7 @@ pub enum NodeKind {
         input: Option<InputRef>,
         levels: u32,
         kernel: Kernel,
+        mod_levels: Option<InputRef>,
     },
 
     /// Image -> Image. Real *color* error-diffusion dithering: runs
@@ -271,6 +287,7 @@ pub enum NodeKind {
         block_size: u32,
         max_offset: u32,
         seed: u32,
+        mod_offset: Option<InputRef>,
     },
 
     /// Image -> Image. Adds random per-pixel luminance noise. `modulation`
@@ -312,7 +329,11 @@ pub enum NodeKind {
 
     /// Image -> Image. Separable box blur. See
     /// `dither_core::dither::filters::box_blur`.
-    Blur { input: Option<InputRef>, radius: u32 },
+    Blur {
+        input: Option<InputRef>,
+        radius: u32,
+        mod_radius: Option<InputRef>,
+    },
 
     /// Image -> Image. Unsharp-mask sharpen. See
     /// `dither_core::dither::filters::sharpen`.
@@ -498,6 +519,7 @@ pub enum NodeKind {
         map: Option<InputRef>,
         x_strength: f32,
         y_strength: f32,
+        mod_strength: Option<InputRef>,
     },
 
     /// Pattern, Pattern (map) -> Pattern. Same idea as `DisplaceImage`
@@ -531,6 +553,9 @@ pub enum NodeKind {
         input: Option<InputRef>,
         cells_w: u32,
         cells_h: u32,
+        /// Rank-normalize the cells so thresholds are evenly spread
+        /// (correct tone response for any source image).
+        equalize: bool,
     },
 
     /// Source node: a constant number. No inputs, Scalar output --
@@ -648,11 +673,19 @@ pub enum NodeKind {
 
     /// Image -> Image. Fills each cell with its own average color at
     /// full resolution. See `dither_core::dither::filters::mosaic`.
-    Mosaic { input: Option<InputRef>, cell_size: u32 },
+    Mosaic {
+        input: Option<InputRef>,
+        cell_size: u32,
+        mod_cell: Option<InputRef>,
+    },
 
     /// Image -> Image. Edge-preserving painterly smoothing. See
     /// `dither_core::dither::filters::kuwahara`.
-    Kuwahara { input: Option<InputRef>, radius: u32 },
+    Kuwahara {
+        input: Option<InputRef>,
+        radius: u32,
+        mod_radius: Option<InputRef>,
+    },
 
     /// Image -> Image. Radial pinch/bulge lens warp. `modulation` is an
     /// optional Modulation input (e.g. a `Sensor`'s output) that scales
@@ -747,9 +780,160 @@ pub enum NodeKind {
         mix: f32,
     },
 
+    /// (no input) -> Modulation. A *time-based* keyframe curve: emits a
+    /// uniform 1x1 Modulation whose value is the curve (`points`)
+    /// evaluated at `time` (0..1 through the video). The editor injects
+    /// `time` per frame during a video render (and from the working-frame
+    /// scrubber while editing). Combine with spatial Field/Sensor fields
+    /// via Mod Math for "animated AND spatially-varying". See
+    /// `dither_core::dither::sensors::curve_eval`.
+    Curve {
+        points: Vec<(f32, f32)>,
+        time: f32,
+    },
+
+    /// Image -> Image. Iso-luminance contour lines (topographic banding).
+    /// See `dither_core::dither::effects::contour_lines`.
+    ContourLines {
+        input: Option<InputRef>,
+        bands: u32,
+        thickness: u32,
+        invert: bool,
+    },
+
+    /// Image -> Image. Angled halftone dot screen. See
+    /// `dither_core::dither::effects::halftone`.
+    Halftone {
+        input: Option<InputRef>,
+        cell: u32,
+        angle_deg: f32,
+        shape: effects::HalftoneShape,
+        invert: bool,
+    },
+
+    /// Image -> Image. Radial chromatic aberration. See
+    /// `dither_core::dither::effects::chromatic_aberration`.
+    ChromaticAberration { input: Option<InputRef>, amount: f32 },
+
+    /// Image -> Image. Bloom/glow of the bright regions. See
+    /// `dither_core::dither::effects::bloom`.
+    Bloom {
+        input: Option<InputRef>,
+        threshold: f32,
+        radius: u32,
+        intensity: f32,
+    },
+
+    /// Image -> Image. Splits one component (R/G/B/Luma/Hue/Sat/Value)
+    /// out as grayscale. See `dither_core::dither::effects::extract_channel`.
+    ExtractChannel {
+        input: Option<InputRef>,
+        kind: effects::ChannelKind,
+    },
+
+    /// (Image, Image, Image) -> Image. Combines three grayscale sources
+    /// as R/G/B or H/S/V. See
+    /// `dither_core::dither::effects::combine_channels`.
+    CombineChannels {
+        a: Option<InputRef>,
+        b: Option<InputRef>,
+        c: Option<InputRef>,
+        mode: effects::JoinMode,
+    },
+
+    /// (no input) -> Palette. A built-in retro palette. See
+    /// `dither_core::dither::palette::builtin_palette`.
+    BuiltinPalette { preset: palette::PalettePreset },
+
+    /// Image -> Image. Four-plane CMYK halftone. See
+    /// `dither_core::dither::effects::cmyk_halftone`.
+    CmykHalftone { input: Option<InputRef>, cell: u32 },
+
+    /// Image -> Image. Riemersma (Hilbert-curve) error-diffusion dither.
+    /// See `dither_core::dither::error_diffusion::riemersma`.
+    RiemersmaDither { input: Option<InputRef> },
+
+    FlowField { input: Option<InputRef>, spacing: u32, length: f32, invert: bool },
+    AsciiDither { input: Option<InputRef>, cell: u32, invert: bool },
+    GradientMap { input: Option<InputRef>, palette_input: Option<InputRef> },
+    JpegGlitch { input: Option<InputRef>, quality: f32, block_shift: u32, corruption: f32, seed: u32 },
+
+    /// Passthrough used to "bypass" a node without unwiring it: outputs
+    /// its input image unchanged. The editor swaps a node's real kind for
+    /// this when its Bypass toggle is on.
+    Bypass { input: Option<InputRef> },
+    /// A/B switch: outputs input `a` or `b` depending on `use_b`, for
+    /// flipping between two sub-chains with one click.
+    Switch { a: Option<InputRef>, b: Option<InputRef>, use_b: bool },
+
+    ToneCurve { input: Option<InputRef>, points: Vec<(f32, f32)>, channel: effects::ToneChannel },
+    PolarCoords { input: Option<InputRef>, to_polar: bool, cx: f32, cy: f32 },
+    Kaleidoscope { input: Option<InputRef>, segments: u32, angle_deg: f32, cx: f32, cy: f32 },
+    Twirl {
+        input: Option<InputRef>,
+        modulation: Option<InputRef>,
+        strength_deg: f32,
+        radius: f32,
+        cx: f32,
+        cy: f32,
+    },
+    TemporalNoise { width: u32, height: u32, scale: u32, seed: u32, speed: f32, time: f32, pattern: u32 },
+    /// Video feedback/echo: `prev` (last frame's output, injected by the
+    /// editor) is faded by `decay` and mixed with the current frame.
+    Feedback { input: Option<InputRef>, prev: Option<ImageRef>, decay: f32, mode: effects::FeedbackMode },
+
+    /// Source: procedural noise image (Perlin/Ridged/Worley/Worley edges),
+    /// animated by `time * speed`.
+    Noise {
+        width: u32,
+        height: u32,
+        kind: effects::NoiseKind,
+        scale: u32,
+        octaves: u32,
+        seed: u32,
+        speed: f32,
+        time: f32,
+    },
+    /// Image -> Image. Multi-stop gradient map: luminance -> ramp color.
+    ColorRamp { input: Option<InputRef>, stops: Vec<(f32, [f32; 4])> },
+    /// Image -> Image. sRGB -> linear light. Inserted automatically in
+    /// front of black/white dithers when linear-light dithering is on.
+    Linearize { input: Option<InputRef> },
+    /// Image -> Image. Apply a loaded 1D/3D color LUT (`None` = passthrough
+    /// until one is loaded), blended with the original by `mix`.
+    ApplyLut { input: Option<InputRef>, lut: Option<std::sync::Arc<lut::Lut>>, mix: f32 },
+    /// Source: a uniform Modulation value following an audio file's
+    /// loudness (`band`) at `seconds` into the timeline:
+    /// `floor + (1 - floor) * clamp(envelope * gain)`. Unloaded = 1.0
+    /// (neutral, so wiring it in before loading audio changes nothing).
+    AudioReactive {
+        env: Option<std::sync::Arc<audio::AudioEnvelope>>,
+        band: audio::AudioBand,
+        seconds: f32,
+        gain: f32,
+        smooth: f32,
+        floor: f32,
+    },
+    LineContour {
+        input: Option<InputRef>,
+        modulation: Option<InputRef>,
+        spacing: u32,
+        thickness: u32,
+        amount: f32,
+        vertical: bool,
+        invert: bool,
+        dot_spacing: u32,
+        /// Animated per-line wobble (amount 0 = off).
+        noise: effects::LineNoise,
+    },
+
     /// Image -> Image. Single-parameter keystone perspective skew. See
     /// `dither_core::dither::filters::perspective_skew`.
-    PerspectiveSkew { input: Option<InputRef>, skew: f32 },
+    PerspectiveSkew {
+        input: Option<InputRef>,
+        skew: f32,
+        mod_skew: Option<InputRef>,
+    },
 
     /// Image -> Image. Random per-band horizontal slice glitch. See
     /// `dither_core::dither::filters::slice_glitch`.
@@ -758,6 +942,7 @@ pub enum NodeKind {
         slice_height: u32,
         max_offset: u32,
         seed: u32,
+        mod_offset: Option<InputRef>,
     },
 
     /// Image -> Image. Bit-mask color-depth crush. See
@@ -774,6 +959,7 @@ pub enum NodeKind {
         input: Option<InputRef>,
         cell_count: u32,
         seed: u32,
+        mod_cells: Option<InputRef>,
     },
 
     /// Image -> Image. Crops to a normalized rectangle. See
@@ -792,6 +978,7 @@ pub enum NodeKind {
         input: Option<InputRef>,
         repeat_x: u32,
         repeat_y: u32,
+        mod_repeat: Option<InputRef>,
     },
 
     /// Image -> Image. Black-point/white-point/gamma remap.
@@ -826,9 +1013,228 @@ pub enum NodeKind {
         angle_deg: f32,
         mod_strength: Option<InputRef>,
     },
+
+    /// Datamosh family (one engine node, five editor nodes -- see
+    /// `crossmod::MoshVariant`). Stateful like `Feedback`: `held` is the
+    /// previous output and `prev_src` the previous motion-source frame,
+    /// both fed back in by the editor on each timeline step. Before
+    /// `start_frame` the input passes through; at `start_frame` (or when
+    /// there's no valid state) it emits an I-frame (the `keyframe` input
+    /// if wired, else the current frame); afterwards each frame is a
+    /// motion-compensated "P-frame" of `held`. `capture` is written by
+    /// `compute` so the editor can grab this frame's motion source.
+    Datamosh {
+        input: Option<InputRef>,
+        motion: Option<InputRef>,
+        keyframe: Option<InputRef>,
+        variant: crossmod::MoshVariant,
+        block: u32,
+        search: u32,
+        amplify: f32,
+        residual: f32,
+        heal: f32,
+        start_frame: u32,
+        /// Take a fresh keyframe (I-frame) every N frames after the start
+        /// (0 = only once, at the start frame).
+        refresh_every: u32,
+        /// Optional Modulation input: a value >= 0.5 forces a fresh
+        /// keyframe on that frame (wire a Beat Pulse / Controller).
+        trigger: Option<InputRef>,
+        frame: u32,
+        prev_src: Option<Buffer>,
+        held: Option<Buffer>,
+        bloom_pair: Option<(Buffer, Buffer)>,
+        capture: std::sync::Arc<std::sync::Mutex<MoshCapture>>,
+    },
+
+    /// (a, b, mask image?, modulation?) -> Image. Blend-mode mix whose
+    /// per-pixel amount is `amount * mask * modulation`.
+    ModMix {
+        a: Option<InputRef>,
+        b: Option<InputRef>,
+        mask: Option<InputRef>,
+        modulation: Option<InputRef>,
+        mode: crossmod::MixMode,
+        amount: f32,
+        invert: bool,
+    },
+
+    /// (a, b, modulation?) -> Image. Synth-style A x B modulation.
+    SignalMod {
+        a: Option<InputRef>,
+        b: Option<InputRef>,
+        modulation: Option<InputRef>,
+        op: crossmod::SignalOp,
+        depth: f32,
+        freq: f32,
+        angle_deg: f32,
+    },
+
+    /// (a, b) -> Image. Move one property of B onto A.
+    Transfer {
+        a: Option<InputRef>,
+        b: Option<InputRef>,
+        mode: crossmod::TransferMode,
+        amount: f32,
+        radius: u32,
+    },
+
+    /// Source: an LFO as a uniform Modulation value, `min..max`.
+    Lfo {
+        shape: signals::LfoShape,
+        rate_hz: f32,
+        phase: f32,
+        duty: f32,
+        min: f32,
+        max: f32,
+        seed: u32,
+        seconds: f32,
+    },
+
+    /// Source: an attack/decay pulse on each detected audio beat (or a
+    /// BPM metronome), as a uniform Modulation value.
+    BeatPulse {
+        env: Option<std::sync::Arc<audio::AudioEnvelope>>,
+        band: audio::AudioBand,
+        sensitivity: f32,
+        min_gap: f32,
+        use_bpm: bool,
+        bpm: f32,
+        attack: f32,
+        decay: f32,
+        seconds: f32,
+    },
+
+    /// Image -> Modulation. One statistic of the whole image (brightness,
+    /// saturation, motion, ...) times `gain`. Motion compares against
+    /// `prev` (the editor feeds back the previous frame via `capture`).
+    ImageStats {
+        input: Option<InputRef>,
+        kind: signals::StatKind,
+        gain: f32,
+        invert: bool,
+        prev: Option<Buffer>,
+        capture: std::sync::Arc<std::sync::Mutex<MoshCapture>>,
+    },
+
+    /// (image, map?) -> Image. Time displacement / slit-scan over the
+    /// last frames (`history[0]` = previous frame).
+    TimeDisplace {
+        input: Option<InputRef>,
+        map: Option<InputRef>,
+        history: Vec<std::sync::Arc<Buffer>>,
+        mode: tape::SlitMode,
+        depth: u32,
+        block: u32,
+        smooth: bool,
+        capture: std::sync::Arc<std::sync::Mutex<MoshCapture>>,
+    },
+
+    /// (size image?) -> Image. A shape/gradient mask, white on black, the
+    /// size of the optional `input` image (else `width x height`).
+    ShapeMask {
+        input: Option<InputRef>,
+        width: u32,
+        height: u32,
+        shape: crossmod::MaskShape,
+        cx: f32,
+        cy: f32,
+        w: f32,
+        h: f32,
+        angle_deg: f32,
+        feather: f32,
+        invert: bool,
+    },
+
+    /// Image -> Image. Per-pixel R/G/B expressions (see `expr::pixel_script`).
+    PixelScript {
+        input: Option<InputRef>,
+        r: String,
+        g: String,
+        b: String,
+        time: f32,
+    },
+
+    /// Image -> Image. Per-band sideways jitter + flicker (`tape::scan_jitter`).
+    ScanJitter {
+        input: Option<InputRef>,
+        band: u32,
+        amount: f32,
+        flicker: f32,
+        frame: u32,
+        seed: u32,
+    },
+
+    /// (image, guide?) -> Image. One of the `fx::FxKind` effects with its
+    /// generic parameter block. `prev` is the previous output (Afterglow).
+    Fx {
+        input: Option<InputRef>,
+        guide: Option<InputRef>,
+        /// Extra image inputs for kinds that need more than two (Mask
+        /// Merge: mask, source). `None` for everything else.
+        extra: [Option<InputRef>; 2],
+        kind: fx::FxKind,
+        params: [f32; 8],
+        text: String,
+        time: f32,
+        prev: Option<ImageRef>,
+    },
+
+    /// (image?) -> Palette. An edited swatch list; with `live`, unlocked
+    /// swatches follow the input picture's colours each frame.
+    PaletteEdit {
+        input: Option<InputRef>,
+        colors: Vec<[f32; 4]>,
+        locks: Vec<bool>,
+        count: u32,
+        bits: u32,
+        live: bool,
+    },
+
+    /// Image -> Image. VHS tape emulation.
+    Vhs {
+        input: Option<InputRef>,
+        bleed: f32,
+        tracking: f32,
+        noise: f32,
+        wobble: f32,
+        fade: f32,
+        frame: u32,
+        seed: u32,
+    },
+}
+
+/// What a `Datamosh` node saw on its last evaluation, for the editor to
+/// store as next frame's state.
+#[derive(Default, Debug)]
+pub struct MoshCapture {
+    /// This frame's motion source (already resized to the output size).
+    pub src: Option<Buffer>,
+    /// Bloom only: the (prev, cur) source pair whose motion gets repeated.
+    pub pair: Option<(Buffer, Buffer)>,
+    /// False while before `start_frame` (state should be cleared).
+    pub active: bool,
 }
 
 impl NodeKind {
+    /// For black/white (binary) dither nodes, a mutable handle to their
+    /// image input -- so the editor can splice a `Linearize` node in front
+    /// of them for linear-light dithering. `None` for every other kind
+    /// (color/palette dithers compare against sRGB palette colors, and
+    /// multi-level quantizers output gray levels, so linearizing their
+    /// input would shift the result rather than correct it).
+    pub fn binary_dither_input_mut(&mut self) -> Option<&mut Option<InputRef>> {
+        match self {
+            NodeKind::ErrorDiffusion { input, .. }
+            | NodeKind::OrderedDither { input, .. }
+            | NodeKind::RandomThreshold { input }
+            | NodeKind::RiemersmaDither { input }
+            | NodeKind::ModulatedDiffuse { input, .. }
+            | NodeKind::Halftone { input, .. } => Some(input),
+            _ => None,
+        }
+    }
+
     /// This node's input slots, in port order. `None` means an unwired
     /// port (Phase 3's editor would show this as an empty socket).
     pub fn input_refs(&self) -> Vec<Option<InputRef>> {
@@ -846,10 +1252,10 @@ impl NodeKind {
                 ..
             } => vec![*input, *mod_line, *mod_warp],
             NodeKind::Invert { input } => vec![*input],
-            NodeKind::Downscale { input, .. } => vec![*input],
-            NodeKind::UpscaleNearest { input, .. } => vec![*input],
+            NodeKind::Downscale { input, mod_factor, .. } => vec![*input, *mod_factor],
+            NodeKind::UpscaleNearest { input, mod_factor, .. } => vec![*input, *mod_factor],
             NodeKind::Blend { a, b, mix_input, .. } => vec![*a, *b, *mix_input],
-            NodeKind::Quantize { input, .. } => vec![*input],
+            NodeKind::Quantize { input, mod_levels, .. } => vec![*input, *mod_levels],
             NodeKind::ColorDither { input, .. } => vec![*input],
             NodeKind::ClusteredDotPattern { .. } => vec![],
             NodeKind::MathExpr { input, .. } => vec![*input],
@@ -870,12 +1276,12 @@ impl NodeKind {
             NodeKind::Mask { a, b, mask, .. } => vec![*a, *b, *mask],
             NodeKind::ChannelShift { input, .. } => vec![*input],
             NodeKind::PixelSort { input, .. } => vec![*input],
-            NodeKind::BlockDisplace { input, .. } => vec![*input],
+            NodeKind::BlockDisplace { input, mod_offset, .. } => vec![*input, *mod_offset],
             NodeKind::NoiseOverlay { input, modulation, .. } => vec![*input, *modulation],
             NodeKind::ImageOutput { input } => vec![*input],
             NodeKind::Split { input } => vec![*input],
             NodeKind::Composite { a, b, .. } => vec![*a, *b],
-            NodeKind::Blur { input, .. } => vec![*input],
+            NodeKind::Blur { input, mod_radius, .. } => vec![*input, *mod_radius],
             NodeKind::Sharpen { input, mod_amount, .. } => vec![*input, *mod_amount],
             NodeKind::EdgeDetect { input } => vec![*input],
             NodeKind::BrightnessContrast {
@@ -902,7 +1308,7 @@ impl NodeKind {
             NodeKind::PatternWarp { input, .. } => vec![*input],
             NodeKind::DomainWarp { input, mod_amount, .. } => vec![*input, *mod_amount],
             NodeKind::Scanlines { input, mod_strength, .. } => vec![*input, *mod_strength],
-            NodeKind::DisplaceImage { input, map, .. } => vec![*input, *map],
+            NodeKind::DisplaceImage { input, map, mod_strength, .. } => vec![*input, *map, *mod_strength],
             NodeKind::DisplacePattern { input, map, .. } => vec![*input, *map],
             NodeKind::PatternPreview { input, .. } => vec![*input],
             NodeKind::ImageToPattern { input, .. } => vec![*input],
@@ -923,8 +1329,8 @@ impl NodeKind {
                 mod_highlights,
                 ..
             } => vec![*input, *mod_shadows, *mod_midtones, *mod_highlights],
-            NodeKind::Mosaic { input, .. } => vec![*input],
-            NodeKind::Kuwahara { input, .. } => vec![*input],
+            NodeKind::Mosaic { input, mod_cell, .. } => vec![*input, *mod_cell],
+            NodeKind::Kuwahara { input, mod_radius, .. } => vec![*input, *mod_radius],
             NodeKind::PinchBulge { input, modulation, .. } => vec![*input, *modulation],
             NodeKind::Ripple { input, modulation, .. } => vec![*input, *modulation],
             NodeKind::Sensor { input, .. } => vec![*input],
@@ -932,12 +1338,40 @@ impl NodeKind {
             NodeKind::Monitor { input } => vec![*input],
             NodeKind::Field { .. } => vec![],
             NodeKind::ModMath { a, b, .. } => vec![*a, *b],
-            NodeKind::PerspectiveSkew { input, .. } => vec![*input],
-            NodeKind::SliceGlitch { input, .. } => vec![*input],
+            NodeKind::Curve { .. } => vec![],
+            NodeKind::ContourLines { input, .. } => vec![*input],
+            NodeKind::Halftone { input, .. } => vec![*input],
+            NodeKind::ChromaticAberration { input, .. } => vec![*input],
+            NodeKind::Bloom { input, .. } => vec![*input],
+            NodeKind::ExtractChannel { input, .. } => vec![*input],
+            NodeKind::CombineChannels { a, b, c, .. } => vec![*a, *b, *c],
+            NodeKind::BuiltinPalette { .. } => vec![],
+            NodeKind::CmykHalftone { input, .. } => vec![*input],
+            NodeKind::RiemersmaDither { input, .. } => vec![*input],
+            NodeKind::FlowField { input, .. } => vec![*input],
+            NodeKind::AsciiDither { input, .. } => vec![*input],
+            NodeKind::GradientMap { input, palette_input } => vec![*input, *palette_input],
+            NodeKind::JpegGlitch { input, .. } => vec![*input],
+            NodeKind::LineContour { input, modulation, .. } => vec![*input, *modulation],
+            NodeKind::Bypass { input } => vec![*input],
+            NodeKind::Switch { a, b, .. } => vec![*a, *b],
+            NodeKind::ToneCurve { input, .. } => vec![*input],
+            NodeKind::PolarCoords { input, .. } => vec![*input],
+            NodeKind::Kaleidoscope { input, .. } => vec![*input],
+            NodeKind::Twirl { input, modulation, .. } => vec![*input, *modulation],
+            NodeKind::TemporalNoise { .. } => vec![],
+            NodeKind::Feedback { input, .. } => vec![*input],
+            NodeKind::Noise { .. } => vec![],
+            NodeKind::ColorRamp { input, .. } => vec![*input],
+            NodeKind::Linearize { input } => vec![*input],
+            NodeKind::ApplyLut { input, .. } => vec![*input],
+            NodeKind::AudioReactive { .. } => vec![],
+            NodeKind::PerspectiveSkew { input, mod_skew, .. } => vec![*input, *mod_skew],
+            NodeKind::SliceGlitch { input, mod_offset, .. } => vec![*input, *mod_offset],
             NodeKind::BitCrush { input, mod_bits, .. } => vec![*input, *mod_bits],
-            NodeKind::VoronoiCells { input, .. } => vec![*input],
+            NodeKind::VoronoiCells { input, mod_cells, .. } => vec![*input, *mod_cells],
             NodeKind::Crop { input, .. } => vec![*input],
-            NodeKind::Tile { input, .. } => vec![*input],
+            NodeKind::Tile { input, mod_repeat, .. } => vec![*input, *mod_repeat],
             NodeKind::Levels {
                 input,
                 mod_black,
@@ -947,6 +1381,19 @@ impl NodeKind {
             } => vec![*input, *mod_black, *mod_white, *mod_gamma],
             NodeKind::ThresholdHard { input, modulation, .. } => vec![*input, *modulation],
             NodeKind::Emboss { input, mod_strength, .. } => vec![*input, *mod_strength],
+            NodeKind::Datamosh { input, motion, keyframe, trigger, .. } => vec![*input, *motion, *keyframe, *trigger],
+            NodeKind::ModMix { a, b, mask, modulation, .. } => vec![*a, *b, *mask, *modulation],
+            NodeKind::SignalMod { a, b, modulation, .. } => vec![*a, *b, *modulation],
+            NodeKind::Transfer { a, b, .. } => vec![*a, *b],
+            NodeKind::Lfo { .. } | NodeKind::BeatPulse { .. } => vec![],
+            NodeKind::ImageStats { input, .. } => vec![*input],
+            NodeKind::TimeDisplace { input, map, .. } => vec![*input, *map],
+            NodeKind::Vhs { input, .. } => vec![*input],
+            NodeKind::ScanJitter { input, .. } => vec![*input],
+            NodeKind::Fx { input, guide, extra, .. } => vec![*input, *guide, extra[0], extra[1]],
+            NodeKind::PaletteEdit { input, .. } => vec![*input],
+            NodeKind::ShapeMask { input, .. } => vec![*input],
+            NodeKind::PixelScript { input, .. } => vec![*input],
         }
     }
 
@@ -969,7 +1416,7 @@ impl NodeKind {
             NodeKind::Grayscale { .. } => {
                 let img = expect_image(inputs, 0)?;
                 let luma = img.to_grayscale_f32();
-                Ok(Value::Image(Buffer::from_luma_f32(img.width, img.height, &luma)))
+                Ok(Value::img(Buffer::from_luma_f32(img.width, img.height, &luma)))
             }
 
             NodeKind::BayerPattern { size, invert, binarize, threshold, contrast } => {
@@ -993,21 +1440,21 @@ impl NodeKind {
                 let mask = gpu
                     .and_then(|g| g.ordered_dither(&gray, img.width, img.height, &pattern))
                     .unwrap_or_else(|| ordered_dither_with_pattern(&gray, img.width, img.height, &pattern));
-                Ok(Value::Image(Buffer::from_bw_mask(img.width, img.height, &mask)))
+                Ok(Value::img(Buffer::from_bw_mask(img.width, img.height, &mask)))
             }
 
-            NodeKind::ErrorDiffusion { kernel, .. } => {
+            NodeKind::ErrorDiffusion { kernel, serpentine, .. } => {
                 let img = expect_image(inputs, 0)?;
                 let gray = img.to_grayscale_f32();
-                let mask = error_diffusion::diffuse(&gray, img.width, img.height, *kernel);
-                Ok(Value::Image(Buffer::from_bw_mask(img.width, img.height, &mask)))
+                let mask = error_diffusion::diffuse_ex(&gray, img.width, img.height, *kernel, *serpentine);
+                Ok(Value::img(Buffer::from_bw_mask(img.width, img.height, &mask)))
             }
 
             NodeKind::RandomThreshold { .. } => {
                 let img = expect_image(inputs, 0)?;
                 let gray = img.to_grayscale_f32();
                 let mask = random::random_threshold(&gray, img.width, img.height);
-                Ok(Value::Image(Buffer::from_bw_mask(img.width, img.height, &mask)))
+                Ok(Value::img(Buffer::from_bw_mask(img.width, img.height, &mask)))
             }
 
             NodeKind::ModulatedDiffuse {
@@ -1026,32 +1473,34 @@ impl NodeKind {
                     mod_slice(&mod_line),
                     mod_slice(&mod_warp),
                 );
-                Ok(Value::Image(Buffer::from_bw_mask(img.width, img.height, &mask)))
+                Ok(Value::img(Buffer::from_bw_mask(img.width, img.height, &mask)))
             }
 
             NodeKind::Invert { .. } => {
-                let img = expect_image(inputs, 0)?;
-                let mut out = img;
+                let mut out = Arc::unwrap_or_clone(expect_image(inputs, 0)?);
                 for px in out.pixels.chunks_exact_mut(4) {
                     px[0] = 255 - px[0];
                     px[1] = 255 - px[1];
                     px[2] = 255 - px[2];
                     // alpha untouched
                 }
-                Ok(Value::Image(out))
+                Ok(Value::img(out))
             }
 
             NodeKind::Downscale { factor, .. } => {
                 let img = expect_image(inputs, 0)?;
-                Ok(Value::Image(resize::downscale_box(&img, (*factor).max(1))))
+                let s = modulation_scalar(inputs, 1)?.unwrap_or(1.0);
+                let f = ((*factor as f32) * s).round().max(1.0) as u32;
+                Ok(Value::img(resize::downscale_box(&img, f)))
             }
 
             NodeKind::UpscaleNearest { factor, .. } => {
                 let img = expect_image(inputs, 0)?;
-                let factor = (*factor).max(1);
+                let s = modulation_scalar(inputs, 1)?.unwrap_or(1.0);
+                let factor = ((*factor as f32) * s).round().max(1.0) as u32;
                 let target_w = img.width.saturating_mul(factor).max(1);
                 let target_h = img.height.saturating_mul(factor).max(1);
-                Ok(Value::Image(resize::upscale_nearest(&img, target_w, target_h)))
+                Ok(Value::img(resize::upscale_nearest(&img, target_w, target_h)))
             }
 
             NodeKind::Blend { mix, .. } => {
@@ -1065,29 +1514,33 @@ impl NodeKind {
                 // `upscale_nearest` is a general resize despite the name,
                 // it works shrinking a larger `b` down just as well.
                 let b = if b.width != w || b.height != h {
-                    resize::upscale_nearest(&b, w, h)
+                    Arc::new(resize::upscale_nearest(&b, w, h))
                 } else {
                     b
                 };
 
                 let mut out = Buffer::new(w, h);
-                for i in 0..out.pixels.len() {
-                    out.pixels[i] =
-                        (a.pixels[i] as f32 * (1.0 - mix) + b.pixels[i] as f32 * mix).round() as u8;
+                {
+                    out.pixels
+                        .par_iter_mut()
+                        .zip(a.pixels.par_iter().zip(b.pixels.par_iter()))
+                        .for_each(|(o, (&x, &y))| *o = (x as f32 * (1.0 - mix) + y as f32 * mix).round() as u8);
                 }
-                Ok(Value::Image(out))
+                Ok(Value::img(out))
             }
 
             NodeKind::Quantize { levels, kernel, .. } => {
                 let img = expect_image(inputs, 0)?;
                 let gray = img.to_grayscale_f32();
-                let out = quantize::quantize_diffuse(&gray, img.width, img.height, *levels, *kernel);
-                Ok(Value::Image(Buffer::from_luma_f32(img.width, img.height, &out)))
+                let s = modulation_scalar(inputs, 1)?.unwrap_or(1.0);
+                let lv = ((*levels as f32) * s).round().max(2.0) as u32;
+                let out = quantize::quantize_diffuse(&gray, img.width, img.height, lv, *kernel);
+                Ok(Value::img(Buffer::from_luma_f32(img.width, img.height, &out)))
             }
 
             NodeKind::ColorDither { levels, kernel, .. } => {
                 let img = expect_image(inputs, 0)?;
-                Ok(Value::Image(quantize::color_dither(&img, *levels, *kernel)))
+                Ok(Value::img(quantize::color_dither(&img, *levels, *kernel)))
             }
 
             NodeKind::ClusteredDotPattern { size, invert, binarize, threshold, contrast } => {
@@ -1104,7 +1557,7 @@ impl NodeKind {
                 let compiled = CompiledExpr::compile(expression).map_err(|e| NodeError::Expression(e.to_string()))?;
                 let gray = img.to_grayscale_f32();
                 let out = expr::apply_expr(&gray, img.width, img.height, &compiled);
-                Ok(Value::Image(Buffer::from_luma_f32(img.width, img.height, &out)))
+                Ok(Value::img(Buffer::from_luma_f32(img.width, img.height, &out)))
             }
 
             NodeKind::SolidColor { color } => Ok(Value::Color(*color)),
@@ -1135,7 +1588,7 @@ impl NodeKind {
                     None => *highlight_default,
                 };
                 let gray = img.to_grayscale_f32();
-                Ok(Value::Image(color::duotone(&gray, img.width, img.height, shadow, highlight)))
+                Ok(Value::img(color::duotone(&gray, img.width, img.height, shadow, highlight)))
             }
 
             NodeKind::ColorGrid {
@@ -1148,7 +1601,7 @@ impl NodeKind {
                 let img = expect_image(inputs, 0)?;
                 let mod_mix = optional_modulation(inputs, 1)?;
                 let mod_opacity = optional_modulation(inputs, 2)?;
-                Ok(Value::Image(color::color_grid(
+                Ok(Value::img(color::color_grid(
                     &img,
                     *interval,
                     *sample_radius,
@@ -1166,12 +1619,12 @@ impl NodeKind {
                 // Same "resample rather than error on a size mismatch"
                 // policy as `Blend`.
                 let b = if b.width != w || b.height != h {
-                    resize::upscale_nearest(&b, w, h)
+                    Arc::new(resize::upscale_nearest(&b, w, h))
                 } else {
                     b
                 };
                 let mask_img = resolve_map_as_image(inputs, 2, w, h)?;
-                Ok(Value::Image(color::mask_blend(&a, &b, &mask_img, *invert)))
+                Ok(Value::img(color::mask_blend(&a, &b, &mask_img, *invert)))
             }
 
             NodeKind::ChannelShift {
@@ -1181,7 +1634,7 @@ impl NodeKind {
                 ..
             } => {
                 let img = expect_image(inputs, 0)?;
-                Ok(Value::Image(glitch::channel_shift(&img, *shift_r, *shift_g, *shift_b)))
+                Ok(Value::img(glitch::channel_shift(&img, *shift_r, *shift_g, *shift_b)))
             }
 
             NodeKind::PixelSort {
@@ -1191,7 +1644,7 @@ impl NodeKind {
                 ..
             } => {
                 let img = expect_image(inputs, 0)?;
-                Ok(Value::Image(glitch::pixel_sort(&img, *threshold_low, *threshold_high, *vertical)))
+                Ok(Value::img(glitch::pixel_sort(&img, *threshold_low, *threshold_high, *vertical)))
             }
 
             NodeKind::BlockDisplace {
@@ -1201,14 +1654,16 @@ impl NodeKind {
                 ..
             } => {
                 let img = expect_image(inputs, 0)?;
-                Ok(Value::Image(glitch::block_displace(&img, *block_size, *max_offset, *seed)))
+                let s = modulation_scalar(inputs, 1)?.unwrap_or(1.0);
+                let off = ((*max_offset as f32) * s).round().max(0.0) as u32;
+                Ok(Value::img(glitch::block_displace(&img, *block_size, off, *seed)))
             }
 
             NodeKind::NoiseOverlay { amount, seed, .. } => {
                 let img = expect_image(inputs, 0)?;
                 let modulation = optional_modulation(inputs, 1)?;
                 let modulation_ref = modulation.as_ref().map(|(m, w, h)| (m.as_slice(), *w, *h));
-                Ok(Value::Image(glitch::noise_overlay(&img, *amount, *seed, modulation_ref)))
+                Ok(Value::img(glitch::noise_overlay(&img, *amount, *seed, modulation_ref)))
             }
 
             NodeKind::ImageOutput { .. } => expect_image(inputs, 0).map(Value::Image),
@@ -1218,30 +1673,38 @@ impl NodeKind {
             NodeKind::Composite { mode, .. } => {
                 let a = expect_image(inputs, 0)?;
                 let b = expect_image(inputs, 1)?;
-                Ok(Value::Image(composite::composite(&a, &b, *mode)))
+                Ok(Value::img(composite::composite(&a, &b, *mode)))
             }
 
             NodeKind::Blur { radius, .. } => {
                 let img = expect_image(inputs, 0)?;
-                Ok(Value::Image(filters::box_blur(&img, *radius)))
+                // Per-time modulation: scale the radius uniformly by the
+                // wired field's mean (a Curve animates it over the video).
+                let s = modulation_scalar(inputs, 1)?.unwrap_or(1.0);
+                let r = ((*radius as f32) * s).round().max(0.0) as u32;
+                if let Some(out) = gpu.and_then(|g| g.box_blur(&img, r)) {
+                    return Ok(Value::img(out));
+                }
+                Ok(Value::img(filters::box_blur(&img, r)))
             }
 
             NodeKind::Sharpen { amount, radius, .. } => {
                 let img = expect_image(inputs, 0)?;
                 let mod_amount = optional_modulation(inputs, 1)?;
-                Ok(Value::Image(filters::sharpen(&img, *amount, *radius, mod_slice(&mod_amount))))
+                let blur = |b: &Buffer, r: u32| gpu.and_then(|g| g.box_blur(b, r)).unwrap_or_else(|| filters::box_blur(b, r));
+                Ok(Value::img(filters::sharpen_with(&img, *amount, *radius, mod_slice(&mod_amount), &blur)))
             }
 
             NodeKind::EdgeDetect { .. } => {
                 let img = expect_image(inputs, 0)?;
-                Ok(Value::Image(filters::edge_detect(&img)))
+                Ok(Value::img(filters::edge_detect(&img)))
             }
 
             NodeKind::BrightnessContrast { brightness, contrast, .. } => {
                 let img = expect_image(inputs, 0)?;
                 let mod_brightness = optional_modulation(inputs, 1)?;
                 let mod_contrast = optional_modulation(inputs, 2)?;
-                Ok(Value::Image(filters::brightness_contrast(
+                Ok(Value::img(filters::brightness_contrast(
                     &img,
                     *brightness,
                     *contrast,
@@ -1253,7 +1716,7 @@ impl NodeKind {
             NodeKind::Gamma { gamma, .. } => {
                 let img = expect_image(inputs, 0)?;
                 let modulation = optional_modulation(inputs, 1)?;
-                Ok(Value::Image(filters::gamma(&img, *gamma, mod_slice(&modulation))))
+                Ok(Value::img(filters::gamma(&img, *gamma, mod_slice(&modulation))))
             }
 
             NodeKind::HsvAdjust {
@@ -1266,7 +1729,7 @@ impl NodeKind {
                 let mod_hue = optional_modulation(inputs, 1)?;
                 let mod_sat = optional_modulation(inputs, 2)?;
                 let mod_val = optional_modulation(inputs, 3)?;
-                Ok(Value::Image(filters::hsv_adjust(
+                Ok(Value::img(filters::hsv_adjust(
                     &img,
                     *hue_shift,
                     *sat_mul,
@@ -1280,12 +1743,12 @@ impl NodeKind {
             NodeKind::Vignette { strength, radius, .. } => {
                 let img = expect_image(inputs, 0)?;
                 let strength = optional_scalar(inputs, 1, *strength)?;
-                Ok(Value::Image(filters::vignette(&img, strength, *radius)))
+                Ok(Value::img(filters::vignette(&img, strength, *radius)))
             }
 
             NodeKind::FlipRotate { mode, .. } => {
                 let img = expect_image(inputs, 0)?;
-                Ok(Value::Image(filters::flip_rotate(&img, *mode)))
+                Ok(Value::img(filters::flip_rotate(&img, *mode)))
             }
 
             NodeKind::Checkerboard {
@@ -1294,7 +1757,7 @@ impl NodeKind {
                 cell_size,
                 color_a,
                 color_b,
-            } => Ok(Value::Image(generators::checkerboard(
+            } => Ok(Value::img(generators::checkerboard(
                 (*width).max(1),
                 (*height).max(1),
                 *cell_size,
@@ -1311,7 +1774,7 @@ impl NodeKind {
                 softness,
                 color_a,
                 color_b,
-            } => Ok(Value::Image(generators::bars(
+            } => Ok(Value::img(generators::bars(
                 (*width).max(1),
                 (*height).max(1),
                 *angle_deg,
@@ -1328,7 +1791,7 @@ impl NodeKind {
                 vertical,
                 color_a,
                 color_b,
-            } => Ok(Value::Image(generators::gradient(
+            } => Ok(Value::img(generators::gradient(
                 (*width).max(1),
                 (*height).max(1),
                 *vertical,
@@ -1379,7 +1842,7 @@ impl NodeKind {
             NodeKind::DomainWarp { amount, scale, .. } => {
                 let img = expect_image(inputs, 0)?;
                 let mod_amount = optional_modulation(inputs, 1)?;
-                Ok(Value::Image(filters::domain_warp(&img, *amount, *scale, mod_slice(&mod_amount))))
+                Ok(Value::img(filters::domain_warp(&img, *amount, *scale, mod_slice(&mod_amount))))
             }
 
             NodeKind::Scanlines {
@@ -1391,7 +1854,7 @@ impl NodeKind {
             } => {
                 let img = expect_image(inputs, 0)?;
                 let mod_strength = optional_modulation(inputs, 1)?;
-                Ok(Value::Image(filters::scanlines(
+                Ok(Value::img(filters::scanlines(
                     &img,
                     *spacing,
                     *thickness,
@@ -1412,7 +1875,10 @@ impl NodeKind {
                 // hard-requiring Image, converting a Pattern map to a
                 // same-size grayscale image first.
                 let map = resolve_map_as_image(inputs, 1, img.width, img.height)?;
-                Ok(Value::Image(filters::displace(&img, &map, *x_strength, *y_strength)))
+                // mod_strength is input index 2 (after input, map) -- scales
+                // both axes uniformly for per-time (Curve) modulation.
+                let s = modulation_scalar(inputs, 2)?.unwrap_or(1.0);
+                Ok(Value::img(filters::displace(&img, &map, *x_strength * s, *y_strength * s)))
             }
 
             NodeKind::DisplacePattern { amount, .. } => {
@@ -1445,13 +1911,23 @@ impl NodeKind {
                         luma[y * w as usize + x] = pattern.get(x, y);
                     }
                 }
-                Ok(Value::Image(Buffer::from_luma_f32(w, h, &luma)))
+                Ok(Value::img(Buffer::from_luma_f32(w, h, &luma)))
             }
 
-            NodeKind::ImageToPattern { cells_w, cells_h, .. } => {
+            NodeKind::ImageToPattern { cells_w, cells_h, equalize, .. } => {
                 let img = expect_image(inputs, 0)?;
                 let gray = img.to_grayscale_f32();
-                let data = patterns::image_to_grid(&gray, img.width, img.height, *cells_w, *cells_h);
+                let mut data = patterns::image_to_grid(&gray, img.width, img.height, *cells_w, *cells_h);
+                if *equalize && data.len() > 1 {
+                    let mut order: Vec<usize> = (0..data.len()).collect();
+                    order.sort_by(|&a, &b| data[a].partial_cmp(&data[b]).unwrap_or(std::cmp::Ordering::Equal));
+                    let n = data.len() as f32;
+                    let mut ranked = vec![0.0f32; data.len()];
+                    for (rank, &i) in order.iter().enumerate() {
+                        ranked[i] = (rank as f32 + 0.5) / n;
+                    }
+                    data = ranked;
+                }
                 Ok(Value::Pattern(PatternMatrix {
                     width: (*cells_w).max(1) as usize,
                     height: (*cells_h).max(1) as usize,
@@ -1498,13 +1974,13 @@ impl NodeKind {
             NodeKind::PaletteQuantize { .. } => {
                 let img = expect_image(inputs, 0)?;
                 let pal = expect_palette(inputs, 1)?;
-                Ok(Value::Image(palette::palette_quantize(&img, &pal)))
+                Ok(Value::img(palette::palette_quantize(&img, &pal)))
             }
 
             NodeKind::PaletteDither { matrix_size, .. } => {
                 let img = expect_image(inputs, 0)?;
                 let pal = expect_palette(inputs, 1)?;
-                Ok(Value::Image(palette::yliluoma_dither(&img, &pal, *matrix_size)))
+                Ok(Value::img(palette::yliluoma_dither(&img, &pal, *matrix_size)))
             }
 
             NodeKind::BlueNoisePattern { size, seed, invert, binarize, threshold, contrast } => {
@@ -1519,7 +1995,7 @@ impl NodeKind {
             NodeKind::HueRotate { degrees, .. } => {
                 let img = expect_image(inputs, 0)?;
                 let modulation = optional_modulation(inputs, 1)?;
-                Ok(Value::Image(filters::hue_rotate(&img, *degrees, mod_slice(&modulation))))
+                Ok(Value::img(filters::hue_rotate(&img, *degrees, mod_slice(&modulation))))
             }
 
             NodeKind::ColorBalance {
@@ -1532,7 +2008,7 @@ impl NodeKind {
                 let mod_shadows = optional_modulation(inputs, 1)?;
                 let mod_midtones = optional_modulation(inputs, 2)?;
                 let mod_highlights = optional_modulation(inputs, 3)?;
-                Ok(Value::Image(filters::color_balance(
+                Ok(Value::img(filters::color_balance(
                     &img,
                     *shadows,
                     *midtones,
@@ -1545,12 +2021,16 @@ impl NodeKind {
 
             NodeKind::Mosaic { cell_size, .. } => {
                 let img = expect_image(inputs, 0)?;
-                Ok(Value::Image(filters::mosaic(&img, *cell_size)))
+                let s = modulation_scalar(inputs, 1)?.unwrap_or(1.0);
+                let cell = ((*cell_size as f32) * s).round().max(1.0) as u32;
+                Ok(Value::img(filters::mosaic(&img, cell)))
             }
 
             NodeKind::Kuwahara { radius, .. } => {
                 let img = expect_image(inputs, 0)?;
-                Ok(Value::Image(filters::kuwahara(&img, *radius)))
+                let s = modulation_scalar(inputs, 1)?.unwrap_or(1.0);
+                let r = ((*radius as f32) * s).round().max(1.0) as u32;
+                Ok(Value::img(filters::kuwahara(&img, r)))
             }
 
             NodeKind::PinchBulge {
@@ -1563,7 +2043,7 @@ impl NodeKind {
                 let img = expect_image(inputs, 0)?;
                 let modulation = optional_modulation(inputs, 1)?;
                 let modulation_ref = modulation.as_ref().map(|(m, w, h)| (m.as_slice(), *w, *h));
-                Ok(Value::Image(filters::pinch_bulge(
+                Ok(Value::img(filters::pinch_bulge(
                     &img,
                     *strength,
                     *radius,
@@ -1583,7 +2063,7 @@ impl NodeKind {
                 let img = expect_image(inputs, 0)?;
                 let modulation = optional_modulation(inputs, 1)?;
                 let modulation_ref = modulation.as_ref().map(|(m, w, h)| (m.as_slice(), *w, *h));
-                Ok(Value::Image(filters::ripple(
+                Ok(Value::img(filters::ripple(
                     &img,
                     *amplitude,
                     *wavelength,
@@ -1621,7 +2101,8 @@ impl NodeKind {
 
             NodeKind::PerspectiveSkew { skew, .. } => {
                 let img = expect_image(inputs, 0)?;
-                Ok(Value::Image(filters::perspective_skew(&img, *skew)))
+                let s = modulation_scalar(inputs, 1)?.unwrap_or(1.0);
+                Ok(Value::img(filters::perspective_skew(&img, *skew * s)))
             }
 
             NodeKind::SliceGlitch {
@@ -1631,28 +2112,35 @@ impl NodeKind {
                 ..
             } => {
                 let img = expect_image(inputs, 0)?;
-                Ok(Value::Image(filters::slice_glitch(&img, *slice_height, *max_offset, *seed)))
+                let s = modulation_scalar(inputs, 1)?.unwrap_or(1.0);
+                let off = ((*max_offset as f32) * s).round().max(0.0) as u32;
+                Ok(Value::img(filters::slice_glitch(&img, *slice_height, off, *seed)))
             }
 
             NodeKind::BitCrush { bits, .. } => {
                 let img = expect_image(inputs, 0)?;
                 let mod_bits = optional_modulation(inputs, 1)?;
-                Ok(Value::Image(filters::bit_crush(&img, *bits, mod_slice(&mod_bits))))
+                Ok(Value::img(filters::bit_crush(&img, *bits, mod_slice(&mod_bits))))
             }
 
             NodeKind::VoronoiCells { cell_count, seed, .. } => {
                 let img = expect_image(inputs, 0)?;
-                Ok(Value::Image(filters::voronoi_cells(&img, *cell_count, *seed)))
+                let s = modulation_scalar(inputs, 1)?.unwrap_or(1.0);
+                let cells = ((*cell_count as f32) * s).round().max(1.0) as u32;
+                Ok(Value::img(filters::voronoi_cells(&img, cells, *seed)))
             }
 
             NodeKind::Crop { x0, y0, x1, y1, .. } => {
                 let img = expect_image(inputs, 0)?;
-                Ok(Value::Image(filters::crop(&img, *x0, *y0, *x1, *y1)))
+                Ok(Value::img(filters::crop(&img, *x0, *y0, *x1, *y1)))
             }
 
             NodeKind::Tile { repeat_x, repeat_y, .. } => {
                 let img = expect_image(inputs, 0)?;
-                Ok(Value::Image(filters::tile(&img, *repeat_x, *repeat_y)))
+                let s = modulation_scalar(inputs, 1)?.unwrap_or(1.0);
+                let rx = ((*repeat_x as f32) * s).round().max(1.0) as u32;
+                let ry = ((*repeat_y as f32) * s).round().max(1.0) as u32;
+                Ok(Value::img(filters::tile(&img, rx, ry)))
             }
 
             NodeKind::Levels {
@@ -1665,7 +2153,7 @@ impl NodeKind {
                 let mod_black = optional_modulation(inputs, 1)?;
                 let mod_white = optional_modulation(inputs, 2)?;
                 let mod_gamma = optional_modulation(inputs, 3)?;
-                Ok(Value::Image(filters::levels(
+                Ok(Value::img(filters::levels(
                     &img,
                     *black_point,
                     *white_point,
@@ -1679,7 +2167,7 @@ impl NodeKind {
             NodeKind::ThresholdHard { threshold, .. } => {
                 let img = expect_image(inputs, 0)?;
                 let modulation = optional_modulation(inputs, 1)?;
-                Ok(Value::Image(filters::threshold_hard(&img, *threshold, mod_slice(&modulation))))
+                Ok(Value::img(filters::threshold_hard(&img, *threshold, mod_slice(&modulation))))
             }
 
             NodeKind::Monitor { .. } => expect_modulation(inputs, 0).map(Value::Modulation),
@@ -1739,10 +2227,400 @@ impl NodeKind {
                 }))
             }
 
+            NodeKind::Curve { points, time } => {
+                let v = sensors::curve_eval(points, *time);
+                Ok(Value::Modulation(ModulationMap {
+                    width: 1,
+                    height: 1,
+                    data: vec![v],
+                }))
+            }
+
+            NodeKind::ContourLines { bands, thickness, invert, .. } => {
+                let img = expect_image(inputs, 0)?;
+                Ok(Value::img(effects::contour_lines(&img, *bands, *thickness, *invert)))
+            }
+
+            NodeKind::Halftone { cell, angle_deg, shape, invert, .. } => {
+                let img = expect_image(inputs, 0)?;
+                Ok(Value::img(effects::halftone(&img, *cell, *angle_deg, *shape, *invert)))
+            }
+
+            NodeKind::ChromaticAberration { amount, .. } => {
+                let img = expect_image(inputs, 0)?;
+                Ok(Value::img(effects::chromatic_aberration(&img, *amount)))
+            }
+
+            NodeKind::Bloom {
+                threshold,
+                radius,
+                intensity,
+                ..
+            } => {
+                let img = expect_image(inputs, 0)?;
+                let blur = |b: &Buffer, r: u32| gpu.and_then(|g| g.box_blur(b, r)).unwrap_or_else(|| filters::box_blur(b, r));
+                Ok(Value::img(effects::bloom_with(&img, *threshold, *radius, *intensity, &blur)))
+            }
+
+            NodeKind::ExtractChannel { kind, .. } => {
+                let img = expect_image(inputs, 0)?;
+                Ok(Value::img(effects::extract_channel(&img, *kind)))
+            }
+
+            NodeKind::CombineChannels { mode, .. } => {
+                let a = expect_image(inputs, 0)?;
+                let b = expect_image(inputs, 1)?;
+                let c = expect_image(inputs, 2)?;
+                Ok(Value::img(effects::combine_channels(&a, &b, &c, *mode)))
+            }
+
+            NodeKind::BuiltinPalette { preset } => Ok(Value::Palette(palette::builtin_palette(*preset))),
+
+            NodeKind::CmykHalftone { cell, .. } => {
+                let img = expect_image(inputs, 0)?;
+                Ok(Value::img(effects::cmyk_halftone(&img, *cell)))
+            }
+
+            NodeKind::RiemersmaDither { .. } => {
+                let img = expect_image(inputs, 0)?;
+                let gray = img.to_grayscale_f32();
+                let mask = error_diffusion::riemersma(&gray, img.width, img.height);
+                Ok(Value::img(Buffer::from_bw_mask(img.width, img.height, &mask)))
+            }
+
+            NodeKind::FlowField { spacing, length, invert, .. } => {
+                let img = expect_image(inputs, 0)?;
+                Ok(Value::img(effects::flow_field(&img, *spacing, *length, *invert)))
+            }
+
+            NodeKind::AsciiDither { cell, invert, .. } => {
+                let img = expect_image(inputs, 0)?;
+                Ok(Value::img(effects::ascii_dither(&img, *cell, *invert)))
+            }
+
+            NodeKind::GradientMap { .. } => {
+                let img = expect_image(inputs, 0)?;
+                let pal = expect_palette(inputs, 1)?;
+                Ok(Value::img(effects::gradient_map(&img, &pal)))
+            }
+
+            NodeKind::JpegGlitch { quality, block_shift, corruption, seed, .. } => {
+                let img = expect_image(inputs, 0)?;
+                Ok(Value::img(effects::jpeg_glitch(&img, *quality, *block_shift, *corruption, *seed)))
+            }
+
+            NodeKind::Bypass { .. } => {
+                let img = expect_image(inputs, 0)?;
+                Ok(Value::Image(img))
+            }
+
+            NodeKind::Switch { use_b, .. } => {
+                // Pick the selected input; fall back to the other if the
+                // chosen one isn't wired, so a half-wired switch still
+                // shows something rather than erroring.
+                let idx = if *use_b { 1 } else { 0 };
+                let other = if *use_b { 0 } else { 1 };
+                let img = expect_image(inputs, idx).or_else(|_| expect_image(inputs, other))?;
+                Ok(Value::Image(img))
+            }
+
+            NodeKind::ToneCurve { points, channel, .. } => {
+                let img = expect_image(inputs, 0)?;
+                Ok(Value::img(effects::tone_curve(&img, points, *channel)))
+            }
+
+            NodeKind::PolarCoords { to_polar, cx, cy, .. } => {
+                let img = expect_image(inputs, 0)?;
+                Ok(Value::img(filters::polar_coords(&img, *to_polar, *cx, *cy)))
+            }
+
+            NodeKind::Kaleidoscope { segments, angle_deg, cx, cy, .. } => {
+                let img = expect_image(inputs, 0)?;
+                Ok(Value::img(filters::kaleidoscope(&img, *segments, *angle_deg, *cx, *cy)))
+            }
+
+            NodeKind::Twirl { strength_deg, radius, cx, cy, .. } => {
+                let img = expect_image(inputs, 0)?;
+                let modulation = optional_modulation(inputs, 1)?;
+                Ok(Value::img(filters::twirl(&img, *strength_deg, *radius, *cx, *cy, mod_slice(&modulation))))
+            }
+
+            NodeKind::TemporalNoise { width, height, scale, seed, speed, time, pattern } => {
+                Ok(Value::img(effects::temporal_noise_pattern(*width, *height, *scale, *seed, *speed, *time, *pattern)))
+            }
+
+            NodeKind::Feedback { prev, decay, mode, .. } => {
+                let img = expect_image(inputs, 0)?;
+                Ok(Value::img(effects::feedback(&img, prev.as_deref(), *decay, *mode)))
+            }
+
+            NodeKind::Noise { width, height, kind, scale, octaves, seed, speed, time } => Ok(Value::img(
+                effects::noise_image(*width, *height, *kind, *scale, *octaves, *seed, *speed, *time),
+            )),
+
+            NodeKind::ColorRamp { stops, .. } => {
+                let img = expect_image(inputs, 0)?;
+                Ok(Value::img(effects::color_ramp(&img, stops)))
+            }
+
+            NodeKind::Linearize { .. } => {
+                let img = expect_image(inputs, 0)?;
+                Ok(Value::img(effects::linearize(&img)))
+            }
+
+            NodeKind::AudioReactive { env, band, seconds, gain, smooth, floor } => {
+                let v = match env {
+                    Some(e) => {
+                        let level = (e.sample(*band, *seconds, *smooth) * gain).clamp(0.0, 1.0);
+                        let fl = floor.clamp(0.0, 1.0);
+                        fl + (1.0 - fl) * level
+                    }
+                    None => 1.0,
+                };
+                Ok(Value::Modulation(ModulationMap { width: 1, height: 1, data: vec![v] }))
+            }
+
+            NodeKind::ApplyLut { lut: table, mix, .. } => {
+                let img = expect_image(inputs, 0)?;
+                Ok(match table {
+                    Some(t) => Value::img(lut::apply_lut(&img, t, *mix)),
+                    None => Value::Image(img),
+                })
+            }
+
+            NodeKind::LineContour { spacing, thickness, amount, vertical, invert, dot_spacing, noise, .. } => {
+                let img = expect_image(inputs, 0)?;
+                let modulation = optional_modulation(inputs, 1)?;
+                if let Some(out) = gpu.and_then(|g| {
+                    g.line_contour(&img, *spacing, *thickness, *amount, *vertical, *invert, *dot_spacing, mod_slice(&modulation), *noise)
+                }) {
+                    return Ok(Value::img(out));
+                }
+                Ok(Value::img(effects::line_contour_noisy(
+                    &img, *spacing, *thickness, *amount, *vertical, *invert, *dot_spacing, mod_slice(&modulation), *noise,
+                )))
+            }
+
             NodeKind::Emboss { strength, angle_deg, .. } => {
                 let img = expect_image(inputs, 0)?;
                 let mod_strength = optional_modulation(inputs, 1)?;
-                Ok(Value::Image(filters::emboss(&img, *strength, *angle_deg, mod_slice(&mod_strength))))
+                Ok(Value::img(filters::emboss(&img, *strength, *angle_deg, mod_slice(&mod_strength))))
+            }
+
+            NodeKind::Datamosh {
+                variant,
+                block,
+                search,
+                amplify,
+                residual,
+                heal,
+                start_frame,
+                refresh_every,
+                frame,
+                prev_src,
+                held,
+                bloom_pair,
+                capture,
+                ..
+            } => {
+                use crossmod::MoshVariant as V;
+                let img = expect_image(inputs, 0)?;
+                let (w, h) = (img.width, img.height);
+                // Motion source: the separate "motion" input for Transfer
+                // (falls back to the input when unwired), else the input.
+                let src = match (*variant, optional_image(inputs, 1)?) {
+                    (V::Transfer, Some(m)) => crossmod::fit(&m, w, h),
+                    _ => Buffer::clone(&img),
+                };
+                let active = *frame >= *start_frame;
+                let valid = |b: &Option<Buffer>| b.as_ref().is_some_and(|b| b.width == w && b.height == h);
+                // Fresh keyframe (I-frame) on a refresh beat or a trigger.
+                let since = frame.saturating_sub(*start_frame);
+                let refresh = *refresh_every > 0 && since > 0 && since % *refresh_every == 0;
+                let triggered = modulation_scalar(inputs, 3)?.is_some_and(|v| v >= 0.5);
+                let mosh_now = active && *frame > *start_frame && valid(held) && valid(prev_src) && !refresh && !triggered;
+                let mut new_pair = None;
+                let out = if !active {
+                    Buffer::clone(&img)
+                } else if !mosh_now {
+                    // I-frame: the keyframe image (Transition / any variant
+                    // with it wired), else the current frame.
+                    match optional_image(inputs, 2)? {
+                        Some(k) => crossmod::fit(&k, w, h),
+                        None => Buffer::clone(&img),
+                    }
+                } else {
+                    let held = held.as_ref().unwrap();
+                    let prev = prev_src.as_ref().unwrap();
+                    let pair_ok = bloom_pair
+                        .as_ref()
+                        .is_some_and(|(a, b)| a.width == w && a.height == h && b.width == w && b.height == h);
+                    let (p0, p1) = if *variant == V::Bloom && pair_ok {
+                        let (a, b) = bloom_pair.as_ref().unwrap();
+                        (a.clone(), b.clone())
+                    } else {
+                        if *variant == V::Bloom {
+                            new_pair = Some((prev.clone(), src.clone()));
+                        }
+                        (prev.clone(), src.clone())
+                    };
+                    let accel = |a: &[f32], b: &[f32], w: u32, h: u32, blk: u32, s: i32, st: u32| {
+                        gpu.and_then(|g| g.motion_search(a, b, w, h, blk, s, st))
+                    };
+                    let field = crossmod::motion_vectors_with(&p0, &p1, *block, *search, &accel);
+                    let params = crossmod::MoshParams {
+                        amplify: *amplify,
+                        residual: *residual,
+                        heal: *heal,
+                        smooth: *variant == V::Smear,
+                    };
+                    crossmod::mosh_apply(held, &img, &field, &p0, &p1, &params)
+                };
+                if let Ok(mut c) = capture.lock() {
+                    c.src = Some(src);
+                    c.active = active;
+                    c.pair = new_pair;
+                }
+                Ok(Value::img(out))
+            }
+
+            NodeKind::ModMix { mode, amount, invert, .. } => {
+                let a = expect_image(inputs, 0)?;
+                let b = expect_image(inputs, 1)?;
+                let mask = optional_image(inputs, 2)?;
+                let modulation = optional_modulation(inputs, 3)?;
+                Ok(Value::img(crossmod::mod_mix(&a, &b, mask.as_deref(), mod_slice(&modulation), *mode, *amount, *invert)))
+            }
+
+            NodeKind::SignalMod { op, depth, freq, angle_deg, .. } => {
+                let a = expect_image(inputs, 0)?;
+                let b = expect_image(inputs, 1)?;
+                let modulation = optional_modulation(inputs, 2)?;
+                Ok(Value::img(crossmod::signal_mod(&a, &b, *op, *depth, *freq, *angle_deg, mod_slice(&modulation))))
+            }
+
+            NodeKind::Transfer { mode, amount, radius, .. } => {
+                let a = expect_image(inputs, 0)?;
+                let b = expect_image(inputs, 1)?;
+                Ok(Value::img(crossmod::transfer(&a, &b, *mode, *amount, *radius)))
+            }
+
+            NodeKind::Lfo { shape, rate_hz, phase, duty, min, max, seed, seconds } => {
+                let v = signals::lfo_value(*shape, *seconds, *rate_hz, *phase, *duty, *seed);
+                let v = min + (max - min) * v;
+                Ok(Value::Modulation(ModulationMap { width: 1, height: 1, data: vec![v] }))
+            }
+
+            NodeKind::BeatPulse { env, band, sensitivity, min_gap, use_bpm, bpm, attack, decay, seconds } => {
+                let v = if *use_bpm {
+                    let period = 60.0 / bpm.max(1.0);
+                    let dt = seconds.rem_euclid(period);
+                    audio::pulse_since(dt, *attack, *decay)
+                } else {
+                    match env {
+                        Some(e) => {
+                            let beats = audio::detect_beats(e, *band, *sensitivity, *min_gap);
+                            audio::pulse_at(&beats, *seconds, *attack, *decay)
+                        }
+                        None => 0.0,
+                    }
+                };
+                Ok(Value::Modulation(ModulationMap { width: 1, height: 1, data: vec![v.clamp(0.0, 1.0)] }))
+            }
+
+            NodeKind::ImageStats { kind, gain, invert, prev, capture, .. } => {
+                let img = expect_image(inputs, 0)?;
+                let mut v = (signals::image_stat(&img, *kind, prev.as_ref()) * gain).clamp(0.0, 1.0);
+                if *invert {
+                    v = 1.0 - v;
+                }
+                if *kind == signals::StatKind::Motion {
+                    if let Ok(mut c) = capture.lock() {
+                        c.src = Some(Arc::unwrap_or_clone(img));
+                        c.active = true;
+                    }
+                }
+                Ok(Value::Modulation(ModulationMap { width: 1, height: 1, data: vec![v] }))
+            }
+
+            NodeKind::TimeDisplace { history, mode, depth, block, smooth, capture, .. } => {
+                let img = expect_image(inputs, 0)?;
+                let map = optional_image(inputs, 1)?;
+                let mut frames: Vec<&Buffer> = vec![&*img];
+                for f in history.iter().take(depth.saturating_sub(1) as usize) {
+                    if f.width == img.width && f.height == img.height {
+                        frames.push(f.as_ref());
+                    }
+                }
+                let out = tape::time_displace(&frames, map.as_deref(), *mode, *block, *smooth);
+                drop(frames);
+                if let Ok(mut c) = capture.lock() {
+                    c.src = Some(Arc::unwrap_or_clone(img));
+                    c.active = true;
+                }
+                Ok(Value::img(out))
+            }
+
+            NodeKind::ShapeMask { width, height, shape, cx, cy, w, h, angle_deg, feather, invert, .. } => {
+                let (ow, oh) = match optional_image(inputs, 0)? {
+                    Some(img) => (img.width, img.height),
+                    None => ((*width).max(1), (*height).max(1)),
+                };
+                Ok(Value::img(crossmod::shape_mask(ow, oh, *shape, *cx, *cy, *w, *h, *angle_deg, *feather, *invert)))
+            }
+
+            NodeKind::PixelScript { r, g, b, time, .. } => {
+                let img = expect_image(inputs, 0)?;
+                let c = |src: &str| expr::CompiledExpr::compile(src).map_err(|e| NodeError::Expression(format!("{src}: {e:?}")));
+                let (er, eg, eb) = (c(r)?, c(g)?, c(b)?);
+                Ok(Value::img(expr::pixel_script(&img, &er, &eg, &eb, *time)))
+            }
+
+            NodeKind::PaletteEdit { colors, locks, count, bits, live, .. } => {
+                let mut out = colors.clone();
+                if *live {
+                    if let Some(img) = optional_image(inputs, 0)? {
+                        let src = palette::extract_palette(&img, (*count).max(1));
+                        out.resize(src.len().max(out.len()), [0.0, 0.0, 0.0, 1.0]);
+                        for (i, c) in src.into_iter().enumerate() {
+                            if !locks.get(i).copied().unwrap_or(false) {
+                                out[i] = c;
+                            }
+                        }
+                    }
+                }
+                let levels = ((1u32 << (*bits).clamp(1, 8)) - 1) as f32;
+                for c in out.iter_mut() {
+                    for v in c.iter_mut().take(3) {
+                        *v = (v.clamp(0.0, 1.0) * levels).round() / levels;
+                    }
+                }
+                if out.is_empty() {
+                    out.push([0.0, 0.0, 0.0, 1.0]);
+                }
+                Ok(Value::Palette(out))
+            }
+
+            NodeKind::Fx { kind, params, text, time, prev, .. } => {
+                let img = expect_image(inputs, 0)?;
+                let guide = optional_image(inputs, 1)?;
+                let blur = |b: &Buffer, r: u32| gpu.and_then(|g| g.box_blur(b, r)).unwrap_or_else(|| filters::box_blur(b, r));
+                if *kind == fx::FxKind::MaskMerge {
+                    let mask = optional_image(inputs, 2)?;
+                    let source = optional_image(inputs, 3)?;
+                    return Ok(Value::img(fx::mask_merge(&img, guide.as_deref(), mask.as_deref(), source.as_deref(), params, &blur)));
+                }
+                Ok(Value::img(fx::run_with(*kind, &img, guide.as_deref(), params, text, *time, prev.as_deref(), &blur)))
+            }
+
+            NodeKind::ScanJitter { band, amount, flicker, frame, seed, .. } => {
+                let img = expect_image(inputs, 0)?;
+                Ok(Value::img(tape::scan_jitter(&img, *band, *amount, *flicker, *frame, *seed)))
+            }
+
+            NodeKind::Vhs { bleed, tracking, noise, wobble, fade, frame, seed, .. } => {
+                let img = expect_image(inputs, 0)?;
+                Ok(Value::img(tape::vhs(&img, *bleed, *tracking, *noise, *wobble, *fade, *frame, *seed)))
             }
         }
     }
@@ -1770,17 +2648,17 @@ impl NodeKind {
 /// e.g. one produced by a future blue-noise or halftone generator node.
 fn ordered_dither_with_pattern(gray: &[f32], width: u32, height: u32, pattern: &PatternMatrix) -> Vec<f32> {
     let w = width as usize;
-    let h = height as usize;
-    let mut mask = vec![0.0f32; w * h];
-
-    for y in 0..h {
-        for x in 0..w {
-            let idx = y * w + x;
-            let threshold = pattern.get(x, y);
-            mask[idx] = if gray[idx] < threshold { 0.0 } else { 1.0 };
-        }
+    let mut mask = vec![0.0f32; gray.len()];
+    if w == 0 {
+        return mask;
     }
-
+    // One rayon task per row.
+    mask.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
+        for (x, m) in row.iter_mut().enumerate() {
+            *m = if gray[y * w + x] < pattern.get(x, y) { 0.0 } else { 1.0 };
+        }
+    });
+    let _ = height;
     mask
 }
 
@@ -1844,7 +2722,7 @@ fn convert_value(
                         luma[y * w + x] = p.get(x, y);
                     }
                 }
-                Ok(Value::Image(Buffer::from_luma_f32(rw, rh, &luma)))
+                Ok(Value::img(Buffer::from_luma_f32(rw, rh, &luma)))
             }
             ConvertKind::Scalar => {
                 let avg = if p.data.is_empty() { 0.0 } else { p.data.iter().sum::<f32>() / p.data.len() as f32 };
@@ -1886,7 +2764,7 @@ fn convert_value(
         Value::Color(c) => match to {
             ConvertKind::Color => Ok(Value::Color(*c)),
             ConvertKind::Scalar => Ok(Value::Scalar(0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2])),
-            ConvertKind::Image => Ok(Value::Image(generators::solid_fill(rw, rh, *c))),
+            ConvertKind::Image => Ok(Value::img(generators::solid_fill(rw, rh, *c))),
             ConvertKind::Palette => Ok(Value::Palette(vec![*c])),
             ConvertKind::Pattern => {
                 // No existing precedent for Color -> Pattern either: a
@@ -1908,7 +2786,7 @@ fn convert_value(
         Value::Scalar(v) => match to {
             ConvertKind::Scalar => Ok(Value::Scalar(*v)),
             ConvertKind::Color => Ok(Value::Color([*v, *v, *v, 1.0])),
-            ConvertKind::Image => Ok(Value::Image(generators::solid_fill(rw, rh, [*v, *v, *v, 1.0]))),
+            ConvertKind::Image => Ok(Value::img(generators::solid_fill(rw, rh, [*v, *v, *v, 1.0]))),
             ConvertKind::Palette => Ok(Value::Palette(vec![[*v, *v, *v, 1.0]])),
             ConvertKind::Pattern => Ok(Value::Pattern(PatternMatrix {
                 width: grid_size,
@@ -1924,7 +2802,7 @@ fn convert_value(
 
         Value::Palette(pal) => match to {
             ConvertKind::Palette => Ok(Value::Palette(pal.clone())),
-            ConvertKind::Image => Ok(Value::Image(palette::palette_stripes(rw, rh, pal))),
+            ConvertKind::Image => Ok(Value::img(palette::palette_stripes(rw, rh, pal))),
             ConvertKind::Color => {
                 if pal.is_empty() {
                     return Ok(Value::Color([0.0, 0.0, 0.0, 1.0]));
@@ -1980,7 +2858,7 @@ fn convert_value(
 
         Value::Modulation(m) => match to {
             ConvertKind::Modulation => Ok(Value::Modulation(m.clone())),
-            ConvertKind::Image => Ok(Value::Image(Buffer::from_luma_f32(m.width.max(1), m.height.max(1), &m.data))),
+            ConvertKind::Image => Ok(Value::img(Buffer::from_luma_f32(m.width.max(1), m.height.max(1), &m.data))),
             ConvertKind::Scalar => {
                 let avg = if m.data.is_empty() { 0.0 } else { m.data.iter().sum::<f32>() / m.data.len() as f32 };
                 Ok(Value::Scalar(avg))
@@ -2012,7 +2890,18 @@ fn convert_value(
     }
 }
 
-fn expect_image(inputs: &[Option<Value>], idx: usize) -> Result<Buffer, NodeError> {
+/// An optional Image input: `None` when unwired, error on a wrong type.
+fn optional_image(inputs: &[Option<Value>], idx: usize) -> Result<Option<ImageRef>, NodeError> {
+    match inputs.get(idx).and_then(Option::as_ref) {
+        Some(Value::Image(b)) => Ok(Some(b.clone())),
+        Some(other) => Err(NodeError::TypeMismatch(other.type_name())),
+        None => Ok(None),
+    }
+}
+
+/// Cheap: images travel as `Arc<Buffer>`, so this is a refcount bump,
+/// not a pixel copy. Nodes that need to mutate use `Arc::unwrap_or_clone`.
+fn expect_image(inputs: &[Option<Value>], idx: usize) -> Result<ImageRef, NodeError> {
     match inputs.get(idx).and_then(Option::as_ref) {
         Some(Value::Image(b)) => Ok(b.clone()),
         Some(other) => Err(NodeError::TypeMismatch(other.type_name())),
@@ -2044,6 +2933,28 @@ fn mod_slice(opt: &Option<(Vec<f32>, u32, u32)>) -> Option<(&[f32], u32, u32)> {
     opt.as_ref().map(|(m, w, h)| (m.as_slice(), *w, *h))
 }
 
+/// Reduce a wired Modulation input to a single scalar (its mean) -- the
+/// "per-time" / "per-frame" modulation used for *geometric* parameters
+/// that have no sensible per-pixel meaning (a blur radius, a skew amount,
+/// a mosaic cell size). Whatever the field is, its average is used to
+/// scale the parameter *uniformly* for the whole frame, so a `Curve`
+/// (which outputs one value that changes per frame) animates the
+/// parameter over the video. `None` if the port isn't wired (leave the
+/// parameter as-is), error on a wrong-typed wire. A constant `Curve`
+/// value of `1.0` reproduces the un-modulated parameter exactly.
+fn modulation_scalar(inputs: &[Option<Value>], idx: usize) -> Result<Option<f32>, NodeError> {
+    match optional_modulation(inputs, idx)? {
+        Some((data, _, _)) => {
+            if data.is_empty() {
+                Ok(Some(1.0))
+            } else {
+                Ok(Some(data.iter().sum::<f32>() / data.len() as f32))
+            }
+        }
+        None => Ok(None),
+    }
+}
+
 fn expect_modulation(inputs: &[Option<Value>], idx: usize) -> Result<ModulationMap, NodeError> {
     match inputs.get(idx).and_then(Option::as_ref) {
         Some(Value::Modulation(m)) => Ok(m.clone()),
@@ -2073,7 +2984,7 @@ fn expect_color(inputs: &[Option<Value>], idx: usize) -> Result<[f32; 4], NodeEr
 /// map port's declared type is switchable in the editor (see
 /// `retype_input_port` in node_editor.rs), whatever actually arrives
 /// here could legitimately be either.
-fn resolve_map_as_image(inputs: &[Option<Value>], idx: usize, width: u32, height: u32) -> Result<Buffer, NodeError> {
+fn resolve_map_as_image(inputs: &[Option<Value>], idx: usize, width: u32, height: u32) -> Result<ImageRef, NodeError> {
     match inputs.get(idx).and_then(Option::as_ref) {
         Some(Value::Image(b)) => Ok(b.clone()),
         Some(Value::Pattern(p)) => {
@@ -2084,7 +2995,7 @@ fn resolve_map_as_image(inputs: &[Option<Value>], idx: usize, width: u32, height
                     luma[y * w + x] = p.get(x, y);
                 }
             }
-            Ok(Buffer::from_luma_f32(width.max(1), height.max(1), &luma))
+            Ok(Arc::new(Buffer::from_luma_f32(width.max(1), height.max(1), &luma)))
         }
         Some(other) => Err(NodeError::TypeMismatch(other.type_name())),
         None => Err(NodeError::MissingInput),

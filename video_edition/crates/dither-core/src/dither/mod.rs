@@ -1,17 +1,24 @@
+pub mod audio;
 pub mod color;
 pub mod composite;
+pub mod crossmod;
+pub mod effects;
 pub mod error_diffusion;
 pub mod expr;
 pub mod filters;
+pub mod fx;
 pub mod generators;
 pub mod glitch;
 pub mod halftone;
+pub mod lut;
 pub mod ordered;
 pub mod palette;
 pub mod patterns;
 pub mod quantize;
 pub mod random;
 pub mod sensors;
+pub mod signals;
+pub mod tape;
 pub mod wave;
 
 use crate::buffer::Buffer;

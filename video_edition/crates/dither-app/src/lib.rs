@@ -6,6 +6,8 @@
 //! these modules.
 
 pub mod app;
+pub mod brand;
+pub mod control;
 pub mod gif_io;
 pub mod gpu;
 pub mod node_editor;

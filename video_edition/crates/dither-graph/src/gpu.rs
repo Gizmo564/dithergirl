@@ -28,6 +28,8 @@
 //! that tries it before falling back, and a shader in `dither-app`.
 
 use crate::value::PatternMatrix;
+use dither_core::dither::effects::LineNoise;
+use dither_core::Buffer;
 
 pub trait GpuAccelerator {
     /// GPU counterpart of `dither-graph`'s internal
@@ -40,4 +42,33 @@ pub trait GpuAccelerator {
     /// the caller falls back to the CPU function and produces the same
     /// result either way, just slower.
     fn ordered_dither(&self, gray: &[f32], width: u32, height: u32, pattern: &PatternMatrix) -> Option<Vec<f32>>;
+
+    /// GPU `effects::line_contour_noisy`. `None` = use the CPU.
+    #[allow(clippy::too_many_arguments)]
+    fn line_contour(
+        &self,
+        _buf: &Buffer,
+        _spacing: u32,
+        _thickness: u32,
+        _amount: f32,
+        _vertical: bool,
+        _invert: bool,
+        _dot_spacing: u32,
+        _modulation: Option<(&[f32], u32, u32)>,
+        _noise: LineNoise,
+    ) -> Option<Buffer> {
+        None
+    }
+
+    /// GPU block-matching motion search for the datamosh nodes (same
+    /// algorithm as `crossmod::motion_vectors_with`'s CPU loop). `None` = CPU.
+    #[allow(clippy::too_many_arguments)]
+    fn motion_search(&self, _prev: &[f32], _cur: &[f32], _w: u32, _h: u32, _block: u32, _search: i32, _step: u32) -> Option<Vec<[f32; 2]>> {
+        None
+    }
+
+    /// GPU `filters::box_blur` (bit-identical integer maths). `None` = CPU.
+    fn box_blur(&self, _buf: &Buffer, _radius: u32) -> Option<Buffer> {
+        None
+    }
 }

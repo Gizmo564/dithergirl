@@ -1,0 +1,58 @@
+{
+  "name": "Bayer screen 1-bit",
+  "description": "The classic cross-hatched 8x8 ordered dither in pure black and white.",
+  "tags": [
+    "1-bit"
+  ],
+  "graph": {
+    "nodes": [
+      {
+        "id": 0,
+        "template": "ImageInput",
+        "x": 40,
+        "y": 160
+      },
+      {
+        "id": 1,
+        "template": "OrderedDither",
+        "x": 290,
+        "y": 160
+      },
+      {
+        "id": 2,
+        "template": "ImageOutput",
+        "x": 540,
+        "y": 160
+      },
+      {
+        "id": 3,
+        "template": "BayerPattern",
+        "x": 290,
+        "y": 420,
+        "bayer_size": 8
+      }
+    ],
+    "connections": [
+      {
+        "from_node": 0,
+        "from_port": "image",
+        "to_node": 1,
+        "to_port": "image"
+      },
+      {
+        "from_node": 1,
+        "from_port": "image",
+        "to_node": 2,
+        "to_port": "image"
+      },
+      {
+        "from_node": 3,
+        "from_port": "pattern",
+        "to_node": 1,
+        "to_port": "pattern"
+      }
+    ],
+    "active_output": 2,
+    "linear_dither": false
+  }
+}

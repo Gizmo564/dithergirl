@@ -1,0 +1,107 @@
+{
+  "name": "Retro 3D palette (90s game)",
+  "description": "Chunky quarter-resolution pixels, a 12-colour palette taken from the picture itself and a 4x4 ordered dither -- the early-3D game look of the pillars reference. Change the Downscale factor for bigger/smaller pixels.",
+  "tags": [
+    "pixel art",
+    "palette",
+    "retro",
+    "reference"
+  ],
+  "graph": {
+    "nodes": [
+      {
+        "id": 0,
+        "template": "ImageInput",
+        "x": 40,
+        "y": 160
+      },
+      {
+        "id": 1,
+        "template": "BrightnessContrast",
+        "x": 290,
+        "y": 160,
+        "brightness": 0.0,
+        "contrast": 1.1
+      },
+      {
+        "id": 2,
+        "template": "Downscale",
+        "x": 540,
+        "y": 160,
+        "downscale_factor": 4
+      },
+      {
+        "id": 3,
+        "template": "PaletteExtract",
+        "x": 540,
+        "y": 380,
+        "palette_size": 12
+      },
+      {
+        "id": 4,
+        "template": "PaletteDither",
+        "x": 790,
+        "y": 160,
+        "bayer_size": 4
+      },
+      {
+        "id": 5,
+        "template": "UpscaleNearest",
+        "x": 1040,
+        "y": 160,
+        "upscale_factor": 4
+      },
+      {
+        "id": 6,
+        "template": "ImageOutput",
+        "x": 1290,
+        "y": 160
+      }
+    ],
+    "connections": [
+      {
+        "from_node": 0,
+        "from_port": "image",
+        "to_node": 1,
+        "to_port": "image"
+      },
+      {
+        "from_node": 1,
+        "from_port": "image",
+        "to_node": 2,
+        "to_port": "image"
+      },
+      {
+        "from_node": 2,
+        "from_port": "image",
+        "to_node": 3,
+        "to_port": "image"
+      },
+      {
+        "from_node": 2,
+        "from_port": "image",
+        "to_node": 4,
+        "to_port": "image"
+      },
+      {
+        "from_node": 3,
+        "from_port": "palette",
+        "to_node": 4,
+        "to_port": "palette"
+      },
+      {
+        "from_node": 4,
+        "from_port": "image",
+        "to_node": 5,
+        "to_port": "image"
+      },
+      {
+        "from_node": 5,
+        "from_port": "image",
+        "to_node": 6,
+        "to_port": "image"
+      }
+    ],
+    "active_output": 6
+  }
+}

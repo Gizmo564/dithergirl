@@ -19,6 +19,7 @@ fn get_px(buf: &Buffer, x: u32, y: u32) -> [f32; 4] {
     ]
 }
 
+#[allow(dead_code)]
 fn set_px(buf: &mut Buffer, x: u32, y: u32, c: [f32; 4]) {
     let o = ((y * buf.width + x) * 4) as usize;
     buf.pixels[o] = (c[0].clamp(0.0, 1.0) * 255.0).round() as u8;
@@ -45,26 +46,22 @@ pub enum CompositeMode {
 pub fn composite(a: &Buffer, b: &Buffer, mode: CompositeMode) -> Buffer {
     let w = a.width.min(b.width);
     let h = a.height.min(b.height);
-    let mut out = Buffer::new(w, h);
-    for y in 0..h {
-        for x in 0..w {
-            let pa = get_px(a, x, y);
-            let pb = get_px(b, x, y);
-            let mut c = [0.0f32; 4];
-            for i in 0..3 {
-                c[i] = match mode {
-                    CompositeMode::Add => pa[i] + pb[i],
-                    CompositeMode::Multiply => pa[i] * pb[i],
-                    CompositeMode::Screen => 1.0 - (1.0 - pa[i]) * (1.0 - pb[i]),
-                    CompositeMode::Difference => (pa[i] - pb[i]).abs(),
-                    CompositeMode::Max => pa[i].max(pb[i]),
-                    CompositeMode::Min => pa[i].min(pb[i]),
-                    CompositeMode::Average => (pa[i] + pb[i]) / 2.0,
-                };
-            }
-            c[3] = (pa[3] + pb[3]) / 2.0;
-            set_px(&mut out, x, y, c);
+    crate::dither::filters::par_build(w, h, |x, y| {
+        let pa = get_px(a, x, y);
+        let pb = get_px(b, x, y);
+        let mut c = [0.0f32; 4];
+        for i in 0..3 {
+            c[i] = match mode {
+                CompositeMode::Add => pa[i] + pb[i],
+                CompositeMode::Multiply => pa[i] * pb[i],
+                CompositeMode::Screen => 1.0 - (1.0 - pa[i]) * (1.0 - pb[i]),
+                CompositeMode::Difference => (pa[i] - pb[i]).abs(),
+                CompositeMode::Max => pa[i].max(pb[i]),
+                CompositeMode::Min => pa[i].min(pb[i]),
+                CompositeMode::Average => (pa[i] + pb[i]) / 2.0,
+            };
         }
-    }
-    out
+        c[3] = (pa[3] + pb[3]) / 2.0;
+        c
+    })
 }

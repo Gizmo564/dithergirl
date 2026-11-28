@@ -4,6 +4,7 @@ use dither_core::{Buffer, Preset};
 use egui::{ColorImage, TextureHandle, TextureOptions};
 
 use crate::node_editor::NodeEditorScreen;
+use crate::node_editor::fit_within;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AppMode {
@@ -28,7 +29,13 @@ pub struct DitherApp {
     /// which turns it into a Downscale/UpscaleNearest node pair around
     /// the preset's algorithm node (see that method's doc comment).
     pattern_scale: u32,
+    /// When the current graph was last autosaved to the recovery file, so
+    /// we only write every `AUTOSAVE_INTERVAL` rather than every frame.
+    last_autosave: std::time::Instant,
 }
+
+/// How often the working graph is written to the crash-recovery file.
+const AUTOSAVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 
 impl DitherApp {
     pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
@@ -48,7 +55,26 @@ impl DitherApp {
             status,
             node_editor: NodeEditorScreen::new(),
             pattern_scale: 1,
+            last_autosave: std::time::Instant::now(),
         }
+    }
+
+    /// Path of the crash-recovery autosave file (in the OS temp dir).
+    fn autosave_path() -> PathBuf {
+        std::env::temp_dir().join("dither_autosave.dithergraph")
+    }
+
+    /// Periodically write the working graph to a recovery file so an
+    /// unexpected exit (or a crash in an experimental feature) doesn't
+    /// lose the session. Cheap: just the node graph, no image pixels, and
+    /// only every `AUTOSAVE_INTERVAL`. Silent on failure -- autosave must
+    /// never itself interrupt the user.
+    fn maybe_autosave(&mut self) {
+        if self.last_autosave.elapsed() < AUTOSAVE_INTERVAL {
+            return;
+        }
+        self.last_autosave = std::time::Instant::now();
+        let _ = self.node_editor.save_project(&Self::autosave_path(), self.source_path.clone());
     }
 
     fn load_image(&mut self, ctx: &egui::Context, path: PathBuf) {
@@ -117,14 +143,17 @@ impl DitherApp {
     fn save_project(&mut self) {
         let Some(path) = rfd::FileDialog::new()
             .set_file_name("untitled.ditherproj.json")
-            .add_filter("Dither Project", &["json"])
+            .add_filter(format!("{} Project", crate::brand::APP_NAME), &["json"])
             .save_file()
         else {
             return;
         };
 
         match self.node_editor.save_project(&path, self.source_path.clone()) {
-            Ok(()) => self.status = format!("Project saved to {}", path.display()),
+            Ok(()) => {
+                self.node_editor.note_recent(&path);
+                self.status = format!("Project saved to {}", path.display());
+            }
             Err(e) => self.status = format!("Save failed: {e}"),
         }
     }
@@ -135,7 +164,7 @@ impl DitherApp {
     /// only incidentally matches a named preset (if at all).
     fn open_project(&mut self, ctx: &egui::Context) {
         let Some(path) = rfd::FileDialog::new()
-            .add_filter("Dither Project", &["json"])
+            .add_filter(format!("{} Project", crate::brand::APP_NAME), &["json"])
             .pick_file()
         else {
             return;
@@ -159,21 +188,96 @@ impl DitherApp {
         }
     }
 
+    /// Save just the node graph -- no source image, not even its path --
+    /// as a reusable `.dithergraph` "look" file that can be applied to any
+    /// future image or video. This is the content-independent counterpart
+    /// to Save Project (which remembers the source image's path).
+    fn save_node_map(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .set_file_name("untitled.dithergraph")
+            .add_filter(format!("{} Node Map", crate::brand::APP_NAME), &["dithergraph"])
+            .save_file()
+        else {
+            return;
+        };
+        match self.node_editor.save_project(&path, None) {
+            Ok(()) => self.status = format!("Node map saved to {}", path.display()),
+            Err(e) => self.status = format!("Save node map failed: {e}"),
+        }
+    }
+
+    /// Load a `.dithergraph` node map, replacing the current graph but
+    /// keeping whatever image/video is already loaded and re-applying the
+    /// map to it (unlike Open Project, which reopens the map's own source).
+    fn open_node_map(&mut self, ctx: &egui::Context) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter(format!("{} Node Map", crate::brand::APP_NAME), &["dithergraph"])
+            .pick_file()
+        else {
+            return;
+        };
+        let existing_source = self.source.clone();
+        match self.node_editor.load_project(ctx, &path) {
+            Ok(_ignored_source_path) => {
+                self.mode = AppMode::NodeEditor;
+                self.selected_preset = None;
+                // Re-apply the map to the image that's already open.
+                if let Some(img) = existing_source {
+                    self.node_editor.set_primary_source_image(img);
+                    self.node_editor.reevaluate(ctx);
+                }
+                self.source = self.node_editor.primary_source_image();
+                self.source_texture = self.source.as_ref().map(|b| make_texture(ctx, "source", b));
+                if let Some(result) = self.node_editor.last_result() {
+                    self.result_texture = Some(make_texture(ctx, "result", result));
+                    self.result = Some(result.clone());
+                }
+                self.status = format!("Node map applied from {}", path.display());
+            }
+            Err(e) => self.status = format!("Open node map failed: {e}"),
+        }
+    }
+
     /// Full-resolution, non-editable raster export (see planning doc
     /// section 2: "Export" is a one-way flattened output, distinct from
     /// the future "Save Project" path).
-    fn export_image(&mut self) {
-        let Some(result) = &self.result else {
-            self.status = "Nothing to export yet -- apply a preset first.".to_owned();
+    /// The finished, full-resolution image to export, regardless of which
+    /// mode produced it. In Presets mode that's `self.result`; in Node
+    /// Editor mode the preview may be downscaled for speed, so we ask the
+    /// graph to re-render the active output at full resolution.
+    fn current_export_buffer(&mut self, ctx: &egui::Context) -> Option<Buffer> {
+        match self.mode {
+            AppMode::Presets => self.result.clone(),
+            AppMode::NodeEditor => self.node_editor.render_full(ctx),
+        }
+    }
+
+    /// True when there's a finished result available to export right now
+    /// (used to enable/disable the export buttons).
+    fn has_exportable(&self) -> bool {
+        match self.mode {
+            AppMode::Presets => self.result.is_some(),
+            AppMode::NodeEditor => self.node_editor.last_result().is_some(),
+        }
+    }
+
+    /// A sensible default export filename stem, from the source image's
+    /// name when known, else a generic fallback.
+    fn export_stem(&self) -> String {
+        self.source_path
+            .as_ref()
+            .and_then(|p| p.file_stem())
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "dithered".to_owned())
+    }
+
+    fn export_image(&mut self, ctx: &egui::Context) {
+        let Some(result) = self.current_export_buffer(ctx) else {
+            self.status = "Nothing to export yet -- load an image and build/apply a look first.".to_owned();
             return;
         };
 
-        let default_name = self
-            .source_path
-            .as_ref()
-            .and_then(|p| p.file_stem())
-            .map(|s| format!("{}_dithered.png", s.to_string_lossy()))
-            .unwrap_or_else(|| "dithered.png".to_owned());
+        let default_name = format!("{}_dithered.png", self.export_stem());
 
         if let Some(path) = rfd::FileDialog::new()
             .set_file_name(&default_name)
@@ -186,6 +290,30 @@ impl DitherApp {
             match result.to_rgba_image().save(&path) {
                 Ok(()) => self.status = format!("Exported to {}", path.display()),
                 Err(e) => self.status = format!("Export failed: {e}"),
+            }
+        }
+    }
+
+    /// Full-resolution vector export: the current result as an SVG (row
+    /// run-length rects). Resolution-independent -- crisp at any zoom,
+    /// ideal for 1-bit / duotone dithers headed for print or the web.
+    fn export_svg(&mut self, ctx: &egui::Context) {
+        let Some(result) = self.current_export_buffer(ctx) else {
+            self.status = "Nothing to export yet -- load an image and build/apply a look first.".to_owned();
+            return;
+        };
+
+        let default_name = format!("{}_dithered.svg", self.export_stem());
+
+        if let Some(path) = rfd::FileDialog::new()
+            .set_file_name(&default_name)
+            .add_filter("SVG", &["svg"])
+            .save_file()
+        {
+            let svg = dither_core::svg::to_svg(&result);
+            match std::fs::write(&path, svg) {
+                Ok(()) => self.status = format!("Exported SVG to {}", path.display()),
+                Err(e) => self.status = format!("SVG export failed: {e}"),
             }
         }
     }
@@ -222,7 +350,25 @@ impl DitherApp {
     }
 }
 
+/// GPU textures have a hard maximum dimension (8192 on most backends via
+/// wgpu). Uploading a preview larger than that used to panic the whole
+/// app with a wgpu validation error. This downsamples (by an integer box
+/// factor) so neither side exceeds `MAX_TEXTURE_DIM` before the pixels
+/// ever reach `load_texture` -- the on-disk export is unaffected, only
+/// the on-screen preview is shrunk, and only when it's enormous.
+pub const MAX_TEXTURE_DIM: u32 = 8192;
+
+pub fn clamp_texture_buffer(buffer: &Buffer) -> std::borrow::Cow<'_, Buffer> {
+    let biggest = buffer.width.max(buffer.height);
+    if biggest <= MAX_TEXTURE_DIM || biggest == 0 {
+        return std::borrow::Cow::Borrowed(buffer);
+    }
+    let factor = biggest.div_ceil(MAX_TEXTURE_DIM);
+    std::borrow::Cow::Owned(dither_core::resize::downscale_box(buffer, factor))
+}
+
 fn make_texture(ctx: &egui::Context, name: &str, buffer: &Buffer) -> TextureHandle {
+    let buffer = clamp_texture_buffer(buffer);
     let image = ColorImage::from_rgba_unmultiplied(
         [buffer.width as usize, buffer.height as usize],
         &buffer.pixels,
@@ -274,28 +420,68 @@ impl eframe::App for DitherApp {
         let ctx = top_ui.ctx().clone();
         let ctx = &ctx;
 
+        self.maybe_autosave();
+
+        // App-wide shortcuts (ignored while typing in a text field).
+        if !ctx.egui_wants_keyboard_input() {
+            let (save, open, export) = ctx.input_mut(|i| {
+                (
+                    i.consume_key(egui::Modifiers::COMMAND, egui::Key::S),
+                    i.consume_key(egui::Modifiers::COMMAND, egui::Key::O),
+                    i.consume_key(egui::Modifiers::COMMAND, egui::Key::E),
+                )
+            });
+            if save {
+                self.save_project();
+            }
+            if open {
+                self.open_project(ctx);
+            }
+            if export && self.has_exportable() {
+                self.export_image(ctx);
+            }
+        }
+
         egui::Panel::top("top").show_inside(top_ui, |ui| {
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut self.mode, AppMode::Presets, "Presets");
                 ui.selectable_value(&mut self.mode, AppMode::NodeEditor, "Node Editor");
                 ui.separator();
 
-                if self.mode == AppMode::Presets {
-                    if ui.button("Open Image...").clicked() {
-                        if let Some(path) = rfd::FileDialog::new()
-                            .add_filter("Images", &["png", "jpg", "jpeg", "tiff", "tif", "bmp", "webp"])
-                            .pick_file()
-                        {
-                            self.load_image(ctx, path);
-                        }
+                if self.mode == AppMode::Presets && ui.button("Open Image...").clicked() {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("Images", &["png", "jpg", "jpeg", "tiff", "tif", "bmp", "webp"])
+                        .pick_file()
+                    {
+                        self.load_image(ctx, path);
                     }
+                }
 
-                    ui.add_enabled_ui(self.result.is_some(), |ui| {
-                        if ui.button("Export Image...").clicked() {
-                            self.export_image();
-                        }
-                    });
+                // Export works in BOTH modes now: Presets exports its
+                // `result`; Node Editor re-renders the active output at
+                // full resolution (see `current_export_buffer`).
+                let exportable = self.has_exportable();
+                ui.add_enabled_ui(exportable, |ui| {
+                    if ui.button("Export Image...").clicked() {
+                        self.export_image(ctx);
+                    }
+                });
+                ui.add_enabled_ui(exportable, |ui| {
+                    if ui.button("Export SVG...").clicked() {
+                        self.export_svg(ctx);
+                    }
+                });
+                if ui
+                    .button("Batch Folder...")
+                    .on_hover_text("Run every image in a folder through the current look and save the results")
+                    .clicked()
+                {
+                    if let Some(msg) = self.node_editor.batch_process(ctx) {
+                        self.status = msg;
+                    }
+                }
 
+                if self.mode == AppMode::Presets {
                     ui.add_enabled_ui(self.selected_preset.is_some(), |ui| {
                         if ui.button("Export Preset Definition...").clicked() {
                             self.export_preset_definition();
@@ -310,6 +496,42 @@ impl eframe::App for DitherApp {
                 }
                 if ui.button("Open Project...").clicked() {
                     self.open_project(ctx);
+                }
+
+                ui.separator();
+
+                if ui.button("Save Node Map...").on_hover_text(
+                    "Save just the node graph (no image) as a reusable .dithergraph you can apply to other content."
+                ).clicked() {
+                    self.save_node_map();
+                }
+                if ui.button("Load Node Map...").on_hover_text(
+                    "Apply a saved .dithergraph node map to the currently loaded image/video."
+                ).clicked() {
+                    self.open_node_map(ctx);
+                }
+
+                if Self::autosave_path().exists()
+                    && ui.button("Recover Autosave").on_hover_text(
+                        "Reload the graph from the automatic crash-recovery file (saved every 30s)."
+                    ).clicked()
+                {
+                    let path = Self::autosave_path();
+                    match self.node_editor.load_project(ctx, &path) {
+                        Ok(source_image_path) => {
+                            self.mode = AppMode::NodeEditor;
+                            self.selected_preset = None;
+                            self.source_path = source_image_path;
+                            self.source = self.node_editor.primary_source_image();
+                            self.source_texture = self.source.as_ref().map(|b| make_texture(ctx, "source", b));
+                            if let Some(result) = self.node_editor.last_result() {
+                                self.result_texture = Some(make_texture(ctx, "result", result));
+                                self.result = Some(result.clone());
+                            }
+                            self.status = "Recovered graph from autosave.".to_owned();
+                        }
+                        Err(e) => self.status = format!("Recover failed: {e}"),
+                    }
                 }
             });
         });
@@ -403,12 +625,4 @@ impl DitherApp {
     }
 }
 
-/// Scale `size` down to fit inside `bounds` while preserving aspect
-/// ratio; never scales up.
-fn fit_within(size: egui::Vec2, bounds: egui::Vec2) -> egui::Vec2 {
-    if size.x <= 0.0 || size.y <= 0.0 || bounds.x <= 0.0 || bounds.y <= 0.0 {
-        return size;
-    }
-    let scale = (bounds.x / size.x).min(bounds.y / size.y).min(1.0);
-    size * scale
-}
+

@@ -11,7 +11,119 @@
 //! nothing that needs verifying against an unfamiliar crate API.
 
 use crate::Buffer;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+
+#[inline]
+fn quant(v: f32) -> u8 {
+    (v.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+/// Parallel image builder: evaluates `f(x, y)` for every pixel of a
+/// `w x h` image across all CPU cores (one rayon task per row) and stores
+/// the returned RGBA (each `0.0..=1.0`). This is the parallel equivalent
+/// of the serial `for y { for x { set_px(&mut out, x, y, f(x, y)) } }`
+/// loops every filter used to run on one core -- `f` must only *read*
+/// shared data (it runs concurrently), which every per-pixel filter here
+/// already does.
+pub(crate) fn par_build<F>(w: u32, h: u32, f: F) -> Buffer
+where
+    F: Fn(u32, u32) -> [f32; 4] + Sync,
+{
+    let mut out = Buffer::new(w, h);
+    if w == 0 || h == 0 {
+        return out;
+    }
+    out.pixels
+        .par_chunks_mut(w as usize * 4)
+        .enumerate()
+        .for_each(|(y, row)| {
+            let y = y as u32;
+            for (x, px) in row.chunks_exact_mut(4).enumerate() {
+                let c = f(x as u32, y);
+                px[0] = quant(c[0]);
+                px[1] = quant(c[1]);
+                px[2] = quant(c[2]);
+                px[3] = quant(c[3]);
+            }
+        });
+    out
+}
+
+/// Like [`par_build`], but `f` returns final RGBA bytes directly (for
+/// effects that already compute 0/255 or quantized channel values).
+pub(crate) fn par_build_u8<F>(w: u32, h: u32, f: F) -> Buffer
+where
+    F: Fn(u32, u32) -> [u8; 4] + Sync,
+{
+    let mut out = Buffer::new(w, h);
+    if w == 0 || h == 0 {
+        return out;
+    }
+    out.pixels
+        .par_chunks_mut(w as usize * 4)
+        .enumerate()
+        .for_each(|(y, row)| {
+            let y = y as u32;
+            for (x, px) in row.chunks_exact_mut(4).enumerate() {
+                px.copy_from_slice(&f(x as u32, y));
+            }
+        });
+    out
+}
+
+/// One horizontal box-blur pass over interleaved RGBA rows using a
+/// sliding-window running sum: O(width) per row no matter the radius
+/// (the old version was O(width * radius)). Rows run in parallel. Edge
+/// pixels are clamped/repeated, matching `get_px`.
+fn hblur_rows(src: &[u8], w: usize, h: usize, r: usize) -> Vec<u8> {
+    let mut dst = vec![0u8; src.len()];
+    if w == 0 || h == 0 {
+        return dst;
+    }
+    let n = (2 * r + 1) as u32;
+    let ri = r as isize;
+    dst.par_chunks_mut(w * 4)
+        .zip(src.par_chunks(w * 4))
+        .for_each(|(out_row, in_row)| {
+            let px = |i: isize, c: usize| -> u32 {
+                let i = i.clamp(0, w as isize - 1) as usize;
+                in_row[i * 4 + c] as u32
+            };
+            let mut sum = [0u32; 4];
+            for (c, s) in sum.iter_mut().enumerate() {
+                for i in -ri..=ri {
+                    *s += px(i, c);
+                }
+            }
+            for x in 0..w {
+                for c in 0..4 {
+                    out_row[x * 4 + c] = ((sum[c] + n / 2) / n) as u8;
+                    let add = px(x as isize + ri + 1, c);
+                    let sub = px(x as isize - ri, c);
+                    sum[c] = sum[c] + add - sub;
+                }
+            }
+        });
+    dst
+}
+
+/// Transpose an interleaved RGBA image (`w x h` -> `h x w`), parallel
+/// over output rows. Lets the vertical blur pass reuse the cache-friendly
+/// horizontal sliding-window code.
+pub(crate) fn transpose_rgba(src: &[u8], w: usize, h: usize) -> Vec<u8> {
+    let mut dst = vec![0u8; src.len()];
+    if w == 0 || h == 0 {
+        return dst;
+    }
+    dst.par_chunks_mut(h * 4).enumerate().for_each(|(sx, row)| {
+        for sy in 0..h {
+            let s = (sy * w + sx) * 4;
+            row[sy * 4..sy * 4 + 4].copy_from_slice(&src[s..s + 4]);
+        }
+    });
+    dst
+}
 
 fn get_px(buf: &Buffer, x: i32, y: i32) -> [f32; 4] {
     let x = x.clamp(0, buf.width as i32 - 1) as u32;
@@ -25,6 +137,7 @@ fn get_px(buf: &Buffer, x: i32, y: i32) -> [f32; 4] {
     ]
 }
 
+#[allow(dead_code)]
 fn set_px(buf: &mut Buffer, x: u32, y: u32, c: [f32; 4]) {
     let o = ((y * buf.width + x) * 4) as usize;
     buf.pixels[o] = (c[0].clamp(0.0, 1.0) * 255.0).round() as u8;
@@ -40,62 +153,47 @@ pub fn box_blur(buf: &Buffer, radius: u32) -> Buffer {
     if radius == 0 {
         return buf.clone();
     }
-    let (w, h) = (buf.width, buf.height);
-    let r = radius as i32;
-    let n = (2 * r + 1) as f32;
-
-    let mut mid = Buffer::new(w, h);
-    for y in 0..h as i32 {
-        for x in 0..w as i32 {
-            let mut sum = [0.0f32; 4];
-            for dx in -r..=r {
-                let p = get_px(buf, x + dx, y);
-                for c in 0..4 {
-                    sum[c] += p[c];
-                }
-            }
-            set_px(&mut mid, x as u32, y as u32, [sum[0] / n, sum[1] / n, sum[2] / n, sum[3] / n]);
-        }
+    let (w, h) = (buf.width as usize, buf.height as usize);
+    if w == 0 || h == 0 {
+        return buf.clone();
     }
-
-    let mut out = Buffer::new(w, h);
-    for y in 0..h as i32 {
-        for x in 0..w as i32 {
-            let mut sum = [0.0f32; 4];
-            for dy in -r..=r {
-                let p = get_px(&mid, x, y + dy);
-                for c in 0..4 {
-                    sum[c] += p[c];
-                }
-            }
-            set_px(&mut out, x as u32, y as u32, [sum[0] / n, sum[1] / n, sum[2] / n, sum[3] / n]);
-        }
+    let r = radius as usize;
+    // Horizontal pass, then transpose so the vertical pass is also a
+    // contiguous row pass, then transpose back. O(w*h) total, parallel.
+    let horiz = hblur_rows(&buf.pixels, w, h, r);
+    let t = transpose_rgba(&horiz, w, h);
+    let vert_t = hblur_rows(&t, h, w, r);
+    let pixels = transpose_rgba(&vert_t, h, w);
+    Buffer {
+        width: buf.width,
+        height: buf.height,
+        pixels,
     }
-    out
 }
 
 /// Unsharp-mask sharpen: `out = orig + amount * (orig - blurred)`.
 pub fn sharpen(buf: &Buffer, amount: f32, radius: u32, mod_amount: Modulation) -> Buffer {
-    let blurred = box_blur(buf, radius.max(1));
+    sharpen_with(buf, amount, radius, mod_amount, &box_blur)
+}
+
+/// `sharpen` with a caller-supplied box blur (the GPU path passes its own).
+pub fn sharpen_with(buf: &Buffer, amount: f32, radius: u32, mod_amount: Modulation, blur: &dyn Fn(&Buffer, u32) -> Buffer) -> Buffer {
+    let blurred = blur(buf, radius.max(1));
     let (w, h) = (buf.width, buf.height);
-    let mut out = Buffer::new(w, h);
-    for y in 0..h {
-        for x in 0..w {
-            let o = get_px(buf, x as i32, y as i32);
-            let b = get_px(&blurred, x as i32, y as i32);
-            let local_amount = match mod_amount {
-                Some((m, mw, mh)) => amount * sample_modulation(m, mw, mh, x, y, w, h),
-                None => amount,
-            };
-            let mut c = [0.0f32; 4];
-            for i in 0..3 {
-                c[i] = o[i] + local_amount * (o[i] - b[i]);
-            }
-            c[3] = o[3];
-            set_px(&mut out, x, y, c);
+    par_build(w, h, |x, y| {
+        let o = get_px(buf, x as i32, y as i32);
+        let b = get_px(&blurred, x as i32, y as i32);
+        let local_amount = match mod_amount {
+            Some((m, mw, mh)) => amount * sample_modulation(m, mw, mh, x, y, w, h),
+            None => amount,
+        };
+        let mut c = [0.0f32; 4];
+        for i in 0..3 {
+            c[i] = o[i] + local_amount * (o[i] - b[i]);
         }
-    }
-    out
+        c[3] = o[3];
+        c
+    })
 }
 
 /// Sobel edge-magnitude detector, output as a grayscale image (white =
@@ -110,18 +208,19 @@ pub fn edge_detect(buf: &Buffer) -> Buffer {
         gray[(y * w + x) as usize]
     };
     let mut out = vec![0.0f32; (w * h) as usize];
-    for y in 0..h as i32 {
-        for x in 0..w as i32 {
+    out.par_chunks_mut(w.max(1) as usize).enumerate().for_each(|(y, row)| {
+        let y = y as i32;
+        for (x, v) in row.iter_mut().enumerate() {
+            let x = x as i32;
             let gx = -get(x - 1, y - 1) - 2.0 * get(x - 1, y) - get(x - 1, y + 1) + get(x + 1, y - 1)
                 + 2.0 * get(x + 1, y)
                 + get(x + 1, y + 1);
             let gy = -get(x - 1, y - 1) - 2.0 * get(x, y - 1) - get(x + 1, y - 1) + get(x - 1, y + 1)
                 + 2.0 * get(x, y + 1)
                 + get(x + 1, y + 1);
-            let mag = (gx * gx + gy * gy).sqrt().clamp(0.0, 1.0);
-            out[(y * w as i32 + x) as usize] = mag;
+            *v = (gx * gx + gy * gy).sqrt().clamp(0.0, 1.0);
         }
-    }
+    });
     Buffer::from_luma_f32(w, h, &out)
 }
 
@@ -134,27 +233,23 @@ type Modulation<'a> = Option<(&'a [f32], u32, u32)>;
 /// parameter; `None` reproduces the exact old uniform behavior.
 pub fn brightness_contrast(buf: &Buffer, brightness: f32, contrast: f32, mod_brightness: Modulation, mod_contrast: Modulation) -> Buffer {
     let (w, h) = (buf.width, buf.height);
-    let mut out = Buffer::new(w, h);
-    for y in 0..h {
-        for x in 0..w {
-            let p = get_px(buf, x as i32, y as i32);
-            let local_brightness = match mod_brightness {
-                Some((m, mw, mh)) => brightness * sample_modulation(m, mw, mh, x, y, w, h),
-                None => brightness,
-            };
-            let local_contrast = match mod_contrast {
-                Some((m, mw, mh)) => contrast * sample_modulation(m, mw, mh, x, y, w, h),
-                None => contrast,
-            };
-            let mut c = [0.0f32; 4];
-            for i in 0..3 {
-                c[i] = (p[i] - 0.5) * local_contrast + 0.5 + local_brightness;
-            }
-            c[3] = p[3];
-            set_px(&mut out, x, y, c);
+    par_build(w, h, |x, y| {
+        let p = get_px(buf, x as i32, y as i32);
+        let local_brightness = match mod_brightness {
+            Some((m, mw, mh)) => brightness * sample_modulation(m, mw, mh, x, y, w, h),
+            None => brightness,
+        };
+        let local_contrast = match mod_contrast {
+            Some((m, mw, mh)) => contrast * sample_modulation(m, mw, mh, x, y, w, h),
+            None => contrast,
+        };
+        let mut c = [0.0f32; 4];
+        for i in 0..3 {
+            c[i] = (p[i] - 0.5) * local_contrast + 0.5 + local_brightness;
         }
-    }
-    out
+        c[3] = p[3];
+        c
+    })
 }
 
 /// Per-channel gamma correction: `out = in ^ (1 / gamma)`. `modulation`
@@ -162,24 +257,20 @@ pub fn brightness_contrast(buf: &Buffer, brightness: f32, contrast: f32, mod_bri
 /// reproduces the exact old uniform behavior.
 pub fn gamma(buf: &Buffer, gamma_value: f32, modulation: Modulation) -> Buffer {
     let (w, h) = (buf.width, buf.height);
-    let mut out = Buffer::new(w, h);
-    for y in 0..h {
-        for x in 0..w {
-            let local_gamma = match modulation {
-                Some((m, mw, mh)) => gamma_value * sample_modulation(m, mw, mh, x, y, w, h),
-                None => gamma_value,
-            };
-            let inv = 1.0 / local_gamma.max(0.01);
-            let p = get_px(buf, x as i32, y as i32);
-            let mut c = [0.0f32; 4];
-            for i in 0..3 {
-                c[i] = p[i].max(0.0).powf(inv);
-            }
-            c[3] = p[3];
-            set_px(&mut out, x, y, c);
+    par_build(w, h, |x, y| {
+        let local_gamma = match modulation {
+            Some((m, mw, mh)) => gamma_value * sample_modulation(m, mw, mh, x, y, w, h),
+            None => gamma_value,
+        };
+        let inv = 1.0 / local_gamma.max(0.01);
+        let p = get_px(buf, x as i32, y as i32);
+        let mut c = [0.0f32; 4];
+        for i in 0..3 {
+            c[i] = p[i].max(0.0).powf(inv);
         }
-    }
-    out
+        c[3] = p[3];
+        c
+    })
 }
 
 fn rgb_to_hsv(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
@@ -228,28 +319,24 @@ pub fn hsv_adjust(
     mod_val: Modulation,
 ) -> Buffer {
     let (w, h) = (buf.width, buf.height);
-    let mut out = Buffer::new(w, h);
-    for y in 0..h {
-        for x in 0..w {
-            let p = get_px(buf, x as i32, y as i32);
-            let (hh, s, v) = rgb_to_hsv(p[0], p[1], p[2]);
-            let local_hue = match mod_hue {
-                Some((m, mw, mh)) => hue_shift * sample_modulation(m, mw, mh, x, y, w, h),
-                None => hue_shift,
-            };
-            let local_sat = match mod_sat {
-                Some((m, mw, mh)) => sat_mul * sample_modulation(m, mw, mh, x, y, w, h),
-                None => sat_mul,
-            };
-            let local_val = match mod_val {
-                Some((m, mw, mh)) => val_mul * sample_modulation(m, mw, mh, x, y, w, h),
-                None => val_mul,
-            };
-            let (r, g, b) = hsv_to_rgb(hh + local_hue, (s * local_sat).clamp(0.0, 1.0), (v * local_val).clamp(0.0, 1.0));
-            set_px(&mut out, x, y, [r, g, b, p[3]]);
-        }
-    }
-    out
+    par_build(w, h, |x, y| {
+        let p = get_px(buf, x as i32, y as i32);
+        let (hh, s, v) = rgb_to_hsv(p[0], p[1], p[2]);
+        let local_hue = match mod_hue {
+            Some((m, mw, mh)) => hue_shift * sample_modulation(m, mw, mh, x, y, w, h),
+            None => hue_shift,
+        };
+        let local_sat = match mod_sat {
+            Some((m, mw, mh)) => sat_mul * sample_modulation(m, mw, mh, x, y, w, h),
+            None => sat_mul,
+        };
+        let local_val = match mod_val {
+            Some((m, mw, mh)) => val_mul * sample_modulation(m, mw, mh, x, y, w, h),
+            None => val_mul,
+        };
+        let (r, g, b) = hsv_to_rgb(hh + local_hue, (s * local_sat).clamp(0.0, 1.0), (v * local_val).clamp(0.0, 1.0));
+        [r, g, b, p[3]]
+    })
 }
 
 /// Multiplicative radial vignette: pixels darken toward the corners.
@@ -261,19 +348,15 @@ pub fn vignette(buf: &Buffer, strength: f32, radius: f32) -> Buffer {
     let cx = w as f32 / 2.0;
     let cy = h as f32 / 2.0;
     let max_dist = (cx * cx + cy * cy).sqrt().max(1.0);
-    let mut out = Buffer::new(w, h);
-    for y in 0..h {
-        for x in 0..w {
-            let p = get_px(buf, x as i32, y as i32);
-            let dx = x as f32 - cx;
-            let dy = y as f32 - cy;
-            let dist = (dx * dx + dy * dy).sqrt() / max_dist;
-            let falloff = ((dist - radius).max(0.0) * strength * 3.0).clamp(0.0, 1.0);
-            let mul = 1.0 - falloff;
-            set_px(&mut out, x, y, [p[0] * mul, p[1] * mul, p[2] * mul, p[3]]);
-        }
-    }
-    out
+    par_build(w, h, |x, y| {
+        let p = get_px(buf, x as i32, y as i32);
+        let dx = x as f32 - cx;
+        let dy = y as f32 - cy;
+        let dist = (dx * dx + dy * dy).sqrt() / max_dist;
+        let falloff = ((dist - radius).max(0.0) * strength * 3.0).clamp(0.0, 1.0);
+        let mul = 1.0 - falloff;
+        [p[0] * mul, p[1] * mul, p[2] * mul, p[3]]
+    })
 }
 
 /// Ripples/distorts an image by sampling it back from a sine-displaced
@@ -284,19 +367,15 @@ pub fn vignette(buf: &Buffer, strength: f32, radius: f32) -> Buffer {
 /// waves).
 pub fn domain_warp(buf: &Buffer, amount: f32, scale: f32, mod_amount: Modulation) -> Buffer {
     let (w, h) = (buf.width, buf.height);
-    let mut out = Buffer::new(w, h);
-    for y in 0..h {
-        for x in 0..w {
-            let local_amount = match mod_amount {
-                Some((m, mw, mh)) => amount * sample_modulation(m, mw, mh, x, y, w, h),
-                None => amount,
-            };
-            let fx = x as f32 + local_amount * (y as f32 * scale).sin();
-            let fy = y as f32 + local_amount * (x as f32 * scale).sin();
-            set_px(&mut out, x, y, get_px(buf, fx.round() as i32, fy.round() as i32));
-        }
-    }
-    out
+    par_build(w, h, |x, y| {
+        let local_amount = match mod_amount {
+            Some((m, mw, mh)) => amount * sample_modulation(m, mw, mh, x, y, w, h),
+            None => amount,
+        };
+        let fx = x as f32 + local_amount * (y as f32 * scale).sin();
+        let fy = y as f32 + local_amount * (x as f32 * scale).sin();
+        get_px(buf, fx.round() as i32, fy.round() as i32)
+    })
 }
 
 /// Literal CRT-style scanlines: darkens every `spacing`-th row (or
@@ -312,23 +391,20 @@ pub fn scanlines(buf: &Buffer, spacing: u32, thickness: u32, strength: f32, vert
     let (w, h) = (buf.width, buf.height);
     let spacing = spacing.max(1);
     let thickness = thickness.max(1).min(spacing);
-    let mut out = buf.clone();
-    for y in 0..h {
-        for x in 0..w {
-            let coord = if vertical { x } else { y };
-            let on_line = coord % spacing < thickness;
-            if on_line {
-                let p = get_px(buf, x as i32, y as i32);
-                let local_strength = match mod_strength {
-                    Some((m, mw, mh)) => strength * sample_modulation(m, mw, mh, x, y, w, h),
-                    None => strength,
-                };
-                let mul = (1.0 - local_strength).clamp(0.0, 1.0);
-                set_px(&mut out, x, y, [p[0] * mul, p[1] * mul, p[2] * mul, p[3]]);
-            }
+    par_build(w, h, |x, y| {
+        let p = get_px(buf, x as i32, y as i32);
+        let coord = if vertical { x } else { y };
+        if coord % spacing < thickness {
+            let local_strength = match mod_strength {
+                Some((m, mw, mh)) => strength * sample_modulation(m, mw, mh, x, y, w, h),
+                None => strength,
+            };
+            let mul = (1.0 - local_strength).clamp(0.0, 1.0);
+            [p[0] * mul, p[1] * mul, p[2] * mul, p[3]]
+        } else {
+            p
         }
-    }
-    out
+    })
 }
 
 /// Displaces `buf` using a second image (`map`) as a displacement map --
@@ -349,19 +425,14 @@ pub fn scanlines(buf: &Buffer, spacing: u32, thickness: u32, strength: f32, vert
 /// up -- i.e. what reads as "thicken/thin").
 pub fn displace(buf: &Buffer, map: &Buffer, x_strength: f32, y_strength: f32) -> Buffer {
     let (w, h) = (buf.width, buf.height);
-    let mut out = buf.clone();
-    for y in 0..h {
-        for x in 0..w {
-            let mx = if w > 0 { (x as u64 * map.width.max(1) as u64 / w.max(1) as u64) as i32 } else { 0 };
-            let my = if h > 0 { (y as u64 * map.height.max(1) as u64 / h.max(1) as u64) as i32 } else { 0 };
-            let m = get_px(map, mx, my);
-            let dx = (m[0] - 0.5) * 2.0 * x_strength;
-            let dy = (m[1] - 0.5) * 2.0 * y_strength;
-            let src = get_px(buf, (x as f32 + dx).round() as i32, (y as f32 + dy).round() as i32);
-            set_px(&mut out, x, y, src);
-        }
-    }
-    out
+    par_build(w, h, |x, y| {
+        let mx = (x as u64 * map.width.max(1) as u64 / w.max(1) as u64) as i32;
+        let my = (y as u64 * map.height.max(1) as u64 / h.max(1) as u64) as i32;
+        let m = get_px(map, mx, my);
+        let dx = (m[0] - 0.5) * 2.0 * x_strength;
+        let dy = (m[1] - 0.5) * 2.0 * y_strength;
+        get_px(buf, (x as f32 + dx).round() as i32, (y as f32 + dy).round() as i32)
+    })
 }
 
 /// Flip and/or rotate (in 90-degree steps) a buffer. Rotations swap
@@ -380,51 +451,17 @@ pub fn flip_rotate(buf: &Buffer, mode: FlipRotateMode) -> Buffer {
     let (w, h) = (buf.width, buf.height);
     match mode {
         FlipRotateMode::None => buf.clone(),
-        FlipRotateMode::FlipHorizontal => {
-            let mut out = Buffer::new(w, h);
-            for y in 0..h {
-                for x in 0..w {
-                    set_px(&mut out, x, y, get_px(buf, (w - 1 - x) as i32, y as i32));
-                }
-            }
-            out
-        }
-        FlipRotateMode::FlipVertical => {
-            let mut out = Buffer::new(w, h);
-            for y in 0..h {
-                for x in 0..w {
-                    set_px(&mut out, x, y, get_px(buf, x as i32, (h - 1 - y) as i32));
-                }
-            }
-            out
-        }
+        FlipRotateMode::FlipHorizontal => par_build(w, h, |x, y| get_px(buf, (w - 1 - x) as i32, y as i32)),
+        FlipRotateMode::FlipVertical => par_build(w, h, |x, y| get_px(buf, x as i32, (h - 1 - y) as i32)),
         FlipRotateMode::Rotate180 => {
-            let mut out = Buffer::new(w, h);
-            for y in 0..h {
-                for x in 0..w {
-                    set_px(&mut out, x, y, get_px(buf, (w - 1 - x) as i32, (h - 1 - y) as i32));
-                }
-            }
-            out
+            par_build(w, h, |x, y| get_px(buf, (w - 1 - x) as i32, (h - 1 - y) as i32))
         }
-        FlipRotateMode::Rotate90 => {
-            let mut out = Buffer::new(h, w);
-            for y in 0..w {
-                for x in 0..h {
-                    set_px(&mut out, x, y, get_px(buf, y as i32, (w as i32 - 1 - x as i32).max(0)));
-                }
-            }
-            out
-        }
-        FlipRotateMode::Rotate270 => {
-            let mut out = Buffer::new(h, w);
-            for y in 0..w {
-                for x in 0..h {
-                    set_px(&mut out, x, y, get_px(buf, (h as i32 - 1 - y as i32).max(0), x as i32));
-                }
-            }
-            out
-        }
+        // 90° clockwise. Output dims are swapped (w_out = h, h_out = w).
+        // For each output pixel (xo, yo): source = (yo, h-1-xo) -- an exact
+        // index permutation, so nothing is cropped, duplicated or stretched.
+        FlipRotateMode::Rotate90 => par_build(h, w, |xo, yo| get_px(buf, yo as i32, (h - 1 - xo) as i32)),
+        // 90° counter-clockwise. Source = (w-1-yo, xo).
+        FlipRotateMode::Rotate270 => par_build(h, w, |xo, yo| get_px(buf, (w - 1 - yo) as i32, xo as i32)),
     }
 }
 
@@ -435,20 +472,16 @@ pub fn flip_rotate(buf: &Buffer, mode: FlipRotateMode) -> Buffer {
 /// `None` reproduces the exact old uniform behavior.
 pub fn hue_rotate(buf: &Buffer, degrees: f32, modulation: Modulation) -> Buffer {
     let (w, h) = (buf.width, buf.height);
-    let mut out = Buffer::new(w, h);
-    for y in 0..h {
-        for x in 0..w {
-            let local_degrees = match modulation {
-                Some((m, mw, mh)) => degrees * sample_modulation(m, mw, mh, x, y, w, h),
-                None => degrees,
-            };
-            let p = get_px(buf, x as i32, y as i32);
-            let (hh, s, v) = rgb_to_hsv(p[0], p[1], p[2]);
-            let (r, g, b) = hsv_to_rgb(hh + local_degrees, s, v);
-            set_px(&mut out, x, y, [r, g, b, p[3]]);
-        }
-    }
-    out
+    par_build(w, h, |x, y| {
+        let local_degrees = match modulation {
+            Some((m, mw, mh)) => degrees * sample_modulation(m, mw, mh, x, y, w, h),
+            None => degrees,
+        };
+        let p = get_px(buf, x as i32, y as i32);
+        let (hh, s, v) = rgb_to_hsv(p[0], p[1], p[2]);
+        let (r, g, b) = hsv_to_rgb(hh + local_degrees, s, v);
+        [r, g, b, p[3]]
+    })
 }
 
 /// Classic shadows/midtones/highlights color grading: each pixel's
@@ -472,31 +505,27 @@ pub fn color_balance(
     mod_highlights: Modulation,
 ) -> Buffer {
     let (w, h) = (buf.width, buf.height);
-    let mut out = Buffer::new(w, h);
-    for y in 0..h {
-        for x in 0..w {
-            let p = get_px(buf, x as i32, y as i32);
-            let luma = 0.299 * p[0] + 0.587 * p[1] + 0.114 * p[2];
-            let w_shadow = (1.0 - luma * 2.0).clamp(0.0, 1.0);
-            let w_highlight = (luma * 2.0 - 1.0).clamp(0.0, 1.0);
-            let w_mid = (1.0 - w_shadow - w_highlight).clamp(0.0, 1.0);
-            let local_shadows = match mod_shadows {
-                Some((m, mw, mh)) => shadows * sample_modulation(m, mw, mh, x, y, w, h),
-                None => shadows,
-            };
-            let local_midtones = match mod_midtones {
-                Some((m, mw, mh)) => midtones * sample_modulation(m, mw, mh, x, y, w, h),
-                None => midtones,
-            };
-            let local_highlights = match mod_highlights {
-                Some((m, mw, mh)) => highlights * sample_modulation(m, mw, mh, x, y, w, h),
-                None => highlights,
-            };
-            let shift = local_shadows * w_shadow + local_midtones * w_mid + local_highlights * w_highlight;
-            set_px(&mut out, x, y, [p[0] + shift, p[1] + shift, p[2] + shift, p[3]]);
-        }
-    }
-    out
+    par_build(w, h, |x, y| {
+        let p = get_px(buf, x as i32, y as i32);
+        let luma = 0.299 * p[0] + 0.587 * p[1] + 0.114 * p[2];
+        let w_shadow = (1.0 - luma * 2.0).clamp(0.0, 1.0);
+        let w_highlight = (luma * 2.0 - 1.0).clamp(0.0, 1.0);
+        let w_mid = (1.0 - w_shadow - w_highlight).clamp(0.0, 1.0);
+        let local_shadows = match mod_shadows {
+            Some((m, mw, mh)) => shadows * sample_modulation(m, mw, mh, x, y, w, h),
+            None => shadows,
+        };
+        let local_midtones = match mod_midtones {
+            Some((m, mw, mh)) => midtones * sample_modulation(m, mw, mh, x, y, w, h),
+            None => midtones,
+        };
+        let local_highlights = match mod_highlights {
+            Some((m, mw, mh)) => highlights * sample_modulation(m, mw, mh, x, y, w, h),
+            None => highlights,
+        };
+        let shift = local_shadows * w_shadow + local_midtones * w_mid + local_highlights * w_highlight;
+        [p[0] + shift, p[1] + shift, p[2] + shift, p[3]]
+    })
 }
 
 /// Fills every `cell_size x cell_size` block with its own average color
@@ -505,18 +534,24 @@ pub fn color_balance(
 /// the way; this keeps every output pixel).
 pub fn mosaic(buf: &Buffer, cell_size: u32) -> Buffer {
     let (w, h) = (buf.width, buf.height);
+    if w == 0 || h == 0 {
+        return buf.clone();
+    }
     let cell = cell_size.max(1);
-    let mut out = Buffer::new(w, h);
-    let mut cy = 0;
-    while cy < h {
-        let y1 = (cy + cell).min(h);
-        let mut cx = 0;
-        while cx < w {
-            let x1 = (cx + cell).min(w);
+    let bw = w.div_ceil(cell);
+    let bh = h.div_ceil(cell);
+    // Each block's average color, computed in parallel, then every pixel
+    // just looks its block up.
+    let avgs: Vec<[f32; 4]> = (0..bw * bh)
+        .into_par_iter()
+        .map(|bi| {
+            let (bx, by) = (bi % bw, bi / bw);
+            let (x0, y0) = (bx * cell, by * cell);
+            let (x1, y1) = ((x0 + cell).min(w), (y0 + cell).min(h));
             let mut sum = [0.0f32; 4];
             let mut count = 0.0f32;
-            for y in cy..y1 {
-                for x in cx..x1 {
+            for y in y0..y1 {
+                for x in x0..x1 {
                     let p = get_px(buf, x as i32, y as i32);
                     for c in 0..4 {
                         sum[c] += p[c];
@@ -524,21 +559,14 @@ pub fn mosaic(buf: &Buffer, cell_size: u32) -> Buffer {
                     count += 1.0;
                 }
             }
-            let avg = if count > 0.0 {
+            if count > 0.0 {
                 [sum[0] / count, sum[1] / count, sum[2] / count, sum[3] / count]
             } else {
                 [0.0, 0.0, 0.0, 1.0]
-            };
-            for y in cy..y1 {
-                for x in cx..x1 {
-                    set_px(&mut out, x, y, avg);
-                }
             }
-            cx = x1;
-        }
-        cy = y1;
-    }
-    out
+        })
+        .collect();
+    par_build(w, h, |x, y| avgs[((y / cell) * bw + x / cell) as usize])
 }
 
 /// Kuwahara filter: an edge-preserving smoothing filter, distinct from
@@ -552,8 +580,6 @@ pub fn mosaic(buf: &Buffer, cell_size: u32) -> Buffer {
 pub fn kuwahara(buf: &Buffer, radius: u32) -> Buffer {
     let (w, h) = (buf.width, buf.height);
     let r = radius.max(1) as i32;
-    let mut out = Buffer::new(w, h);
-
     // Quadrant offsets relative to the center pixel: (dx range, dy range).
     let quadrants: [(i32, i32, i32, i32); 4] = [
         (-r, 0, -r, 0), // top-left
@@ -561,39 +587,33 @@ pub fn kuwahara(buf: &Buffer, radius: u32) -> Buffer {
         (-r, 0, 0, r),  // bottom-left
         (0, r, 0, r),   // bottom-right
     ];
-
-    for y in 0..h {
-        for x in 0..w {
-            let mut best_mean = [0.0f32; 3];
-            let mut best_var = f32::MAX;
-            for &(x0, x1, y0, y1) in &quadrants {
-                let mut sum = [0.0f32; 3];
-                let mut sum_sq = [0.0f32; 3];
-                let mut count = 0.0f32;
-                for dy in y0..=y1 {
-                    for dx in x0..=x1 {
-                        let p = get_px(buf, x as i32 + dx, y as i32 + dy);
-                        for c in 0..3 {
-                            sum[c] += p[c];
-                            sum_sq[c] += p[c] * p[c];
-                        }
-                        count += 1.0;
+    par_build(w, h, |x, y| {
+        let mut best_mean = [0.0f32; 3];
+        let mut best_var = f32::MAX;
+        for &(x0, x1, y0, y1) in &quadrants {
+            let mut sum = [0.0f32; 3];
+            let mut sum_sq = [0.0f32; 3];
+            let mut count = 0.0f32;
+            for dy in y0..=y1 {
+                for dx in x0..=x1 {
+                    let p = get_px(buf, x as i32 + dx, y as i32 + dy);
+                    for c in 0..3 {
+                        sum[c] += p[c];
+                        sum_sq[c] += p[c] * p[c];
                     }
-                }
-                let mean = [sum[0] / count, sum[1] / count, sum[2] / count];
-                let variance: f32 = (0..3)
-                    .map(|c| (sum_sq[c] / count - mean[c] * mean[c]).max(0.0))
-                    .sum();
-                if variance < best_var {
-                    best_var = variance;
-                    best_mean = mean;
+                    count += 1.0;
                 }
             }
-            let alpha = get_px(buf, x as i32, y as i32)[3];
-            set_px(&mut out, x, y, [best_mean[0], best_mean[1], best_mean[2], alpha]);
+            let mean = [sum[0] / count, sum[1] / count, sum[2] / count];
+            let variance: f32 = (0..3).map(|c| (sum_sq[c] / count - mean[c] * mean[c]).max(0.0)).sum();
+            if variance < best_var {
+                best_var = variance;
+                best_mean = mean;
+            }
         }
-    }
-    out
+        let alpha = get_px(buf, x as i32, y as i32)[3];
+        [best_mean[0], best_mean[1], best_mean[2], alpha]
+    })
 }
 
 /// Nearest-sampled lookup into a `mw x mh` per-pixel modulation buffer
@@ -603,7 +623,7 @@ pub fn kuwahara(buf: &Buffer, radius: u32) -> Buffer {
 /// map fed in at a different resolution than the image being warped
 /// still lines up proportionally, same resampling approach
 /// `color::mask_blend` already uses for its mask input.
-fn sample_modulation(map: &[f32], mw: u32, mh: u32, x: u32, y: u32, w: u32, h: u32) -> f32 {
+pub(crate) fn sample_modulation(map: &[f32], mw: u32, mh: u32, x: u32, y: u32, w: u32, h: u32) -> f32 {
     if mw == 0 || mh == 0 || w == 0 || h == 0 {
         return 1.0;
     }
@@ -636,33 +656,27 @@ pub fn pinch_bulge(
     modulation: Option<(&[f32], u32, u32)>,
 ) -> Buffer {
     let (w, h) = (buf.width, buf.height);
-    let mut out = Buffer::new(w, h);
     let center_x = cx * w as f32;
     let center_y = cy * h as f32;
     let radius_px = (radius.max(0.001)) * w.min(h) as f32;
-
-    for y in 0..h {
-        for x in 0..w {
-            let local_strength = match modulation {
-                Some((map, mw, mh)) => strength * sample_modulation(map, mw, mh, x, y, w, h),
-                None => strength,
-            };
-            let dx = x as f32 - center_x;
-            let dy = y as f32 - center_y;
-            let dist = (dx * dx + dy * dy).sqrt();
-            let (src_x, src_y) = if dist < radius_px && dist > 0.0001 {
-                let norm = dist / radius_px;
-                let new_norm = norm.powf(1.0 + local_strength);
-                let factor = new_norm / norm;
-                (center_x + dx * factor, center_y + dy * factor)
-            } else {
-                (x as f32, y as f32)
-            };
-            let p = get_px(buf, src_x.round() as i32, src_y.round() as i32);
-            set_px(&mut out, x, y, p);
-        }
-    }
-    out
+    par_build(w, h, |x, y| {
+        let local_strength = match modulation {
+            Some((map, mw, mh)) => strength * sample_modulation(map, mw, mh, x, y, w, h),
+            None => strength,
+        };
+        let dx = x as f32 - center_x;
+        let dy = y as f32 - center_y;
+        let dist = (dx * dx + dy * dy).sqrt();
+        let (src_x, src_y) = if dist < radius_px && dist > 0.0001 {
+            let norm = dist / radius_px;
+            let new_norm = norm.powf(1.0 + local_strength);
+            let factor = new_norm / norm;
+            (center_x + dx * factor, center_y + dy * factor)
+        } else {
+            (x as f32, y as f32)
+        };
+        get_px(buf, src_x.round() as i32, src_y.round() as i32)
+    })
 }
 
 /// Concentric circular waves radiating from normalized center `(cx,
@@ -682,32 +696,26 @@ pub fn ripple(
     modulation: Option<(&[f32], u32, u32)>,
 ) -> Buffer {
     let (w, h) = (buf.width, buf.height);
-    let mut out = Buffer::new(w, h);
     let center_x = cx * w as f32;
     let center_y = cy * h as f32;
     let wl = wavelength.max(1.0);
-
-    for y in 0..h {
-        for x in 0..w {
-            let local_amplitude = match modulation {
-                Some((map, mw, mh)) => amplitude * sample_modulation(map, mw, mh, x, y, w, h),
-                None => amplitude,
-            };
-            let dx = x as f32 - center_x;
-            let dy = y as f32 - center_y;
-            let dist = (dx * dx + dy * dy).sqrt();
-            let (src_x, src_y) = if dist > 0.0001 {
-                let offset = local_amplitude * (dist / wl * std::f32::consts::TAU).sin();
-                let (ux, uy) = (dx / dist, dy / dist);
-                (x as f32 + ux * offset, y as f32 + uy * offset)
-            } else {
-                (x as f32, y as f32)
-            };
-            let p = get_px(buf, src_x.round() as i32, src_y.round() as i32);
-            set_px(&mut out, x, y, p);
-        }
-    }
-    out
+    par_build(w, h, |x, y| {
+        let local_amplitude = match modulation {
+            Some((map, mw, mh)) => amplitude * sample_modulation(map, mw, mh, x, y, w, h),
+            None => amplitude,
+        };
+        let dx = x as f32 - center_x;
+        let dy = y as f32 - center_y;
+        let dist = (dx * dx + dy * dy).sqrt();
+        let (src_x, src_y) = if dist > 0.0001 {
+            let offset = local_amplitude * (dist / wl * std::f32::consts::TAU).sin();
+            let (ux, uy) = (dx / dist, dy / dist);
+            (x as f32 + ux * offset, y as f32 + uy * offset)
+        } else {
+            (x as f32, y as f32)
+        };
+        get_px(buf, src_x.round() as i32, src_y.round() as i32)
+    })
 }
 
 /// A simplified single-parameter "keystone" perspective skew: shifts
@@ -718,16 +726,11 @@ pub fn ripple(
 /// slider.
 pub fn perspective_skew(buf: &Buffer, skew: f32) -> Buffer {
     let (w, h) = (buf.width, buf.height);
-    let mut out = Buffer::new(w, h);
-    for y in 0..h {
+    par_build(w, h, |x, y| {
         let t = if h > 1 { y as f32 / (h - 1) as f32 - 0.5 } else { 0.0 };
         let shift = skew * w as f32 * t;
-        for x in 0..w {
-            let p = get_px(buf, (x as f32 - shift).round() as i32, y as i32);
-            set_px(&mut out, x, y, p);
-        }
-    }
-    out
+        get_px(buf, (x as f32 - shift).round() as i32, y as i32)
+    })
 }
 
 /// Cuts the image into horizontal bands roughly `slice_height` rows
@@ -739,27 +742,22 @@ pub fn perspective_skew(buf: &Buffer, skew: f32) -> Buffer {
 pub fn slice_glitch(buf: &Buffer, slice_height: u32, max_offset: u32, seed: u32) -> Buffer {
     let (w, h) = (buf.width, buf.height);
     let slice = slice_height.max(1);
-    let mut out = Buffer::new(w, h);
-    let mut band_start = 0u32;
-    let mut band_index = 0u32;
-    while band_start < h {
-        let band_end = (band_start + slice).min(h);
-        let mut state = seed.wrapping_add(band_index.wrapping_mul(2_654_435_761)).max(1);
-        state ^= state << 13;
-        state ^= state >> 17;
-        state ^= state << 5;
-        let unit = (state as f32) / (u32::MAX as f32); // 0..1
-        let offset = ((unit * 2.0 - 1.0) * max_offset as f32).round() as i32;
-        for y in band_start..band_end {
-            for x in 0..w {
-                let p = get_px(buf, x as i32 - offset, y as i32);
-                set_px(&mut out, x, y, p);
-            }
-        }
-        band_start = band_end;
-        band_index += 1;
-    }
-    out
+    // Per-band offsets first (tiny), then every pixel looks its band up.
+    let bands = h.div_ceil(slice).max(1);
+    let offsets: Vec<i32> = (0..bands)
+        .map(|band_index| {
+            let mut state = seed.wrapping_add(band_index.wrapping_mul(2_654_435_761)).max(1);
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            let unit = (state as f32) / (u32::MAX as f32); // 0..1
+            ((unit * 2.0 - 1.0) * max_offset as f32).round() as i32
+        })
+        .collect();
+    par_build(w, h, |x, y| {
+        let offset = offsets[((y / slice) as usize).min(offsets.len() - 1)];
+        get_px(buf, x as i32 - offset, y as i32)
+    })
 }
 
 /// Reduces color depth by literal bit-masking (keeping only the top
@@ -771,9 +769,9 @@ pub fn bit_crush(buf: &Buffer, bits: u32, mod_bits: Modulation) -> Buffer {
     let base_bits = bits.clamp(1, 8);
     let (w, h) = (buf.width, buf.height);
     let mut out = buf.clone();
-    for (i, px) in out.pixels.chunks_exact_mut(4).enumerate() {
-        let x = i as u32 % w;
-        let y = i as u32 / w;
+    out.pixels.par_chunks_exact_mut(4).enumerate().for_each(|(i, px)| {
+        let x = i as u32 % w.max(1);
+        let y = i as u32 / w.max(1);
         // Modulation scales the kept-bit count per pixel (still clamped
         // to 1..=8), so a field can make some regions coarser/blockier
         // than others. `None` keeps the uniform `bits` exactly.
@@ -785,7 +783,7 @@ pub fn bit_crush(buf: &Buffer, bits: u32, mod_bits: Modulation) -> Buffer {
         for c in 0..3 {
             px[c] = (px[c] >> shift) << shift;
         }
-    }
+    });
     out
 }
 
@@ -809,27 +807,21 @@ pub fn voronoi_cells(buf: &Buffer, cell_count: u32, seed: u32) -> Buffer {
     let seeds: Vec<(f32, f32)> = (0..n)
         .map(|_| (next() * w.max(1) as f32, next() * h.max(1) as f32))
         .collect();
-
-    let mut out = Buffer::new(w, h);
-    for y in 0..h {
-        for x in 0..w {
-            let mut best_idx = 0;
-            let mut best_dist = f32::MAX;
-            for (i, &(sx, sy)) in seeds.iter().enumerate() {
-                let dx = x as f32 - sx;
-                let dy = y as f32 - sy;
-                let d = dx * dx + dy * dy;
-                if d < best_dist {
-                    best_dist = d;
-                    best_idx = i;
-                }
+    par_build(w, h, |x, y| {
+        let mut best_idx = 0;
+        let mut best_dist = f32::MAX;
+        for (i, &(sx, sy)) in seeds.iter().enumerate() {
+            let dx = x as f32 - sx;
+            let dy = y as f32 - sy;
+            let d = dx * dx + dy * dy;
+            if d < best_dist {
+                best_dist = d;
+                best_idx = i;
             }
-            let (sx, sy) = seeds[best_idx];
-            let p = get_px(buf, sx.round() as i32, sy.round() as i32);
-            set_px(&mut out, x, y, p);
         }
-    }
-    out
+        let (sx, sy) = seeds[best_idx];
+        get_px(buf, sx.round() as i32, sy.round() as i32)
+    })
 }
 
 /// Crops to a normalized `(x0, y0)..(x1, y1)` rectangle (each
@@ -852,14 +844,7 @@ pub fn crop(buf: &Buffer, x0: f32, y0: f32, x1: f32, y1: f32) -> Buffer {
     let py1 = ((by * h as f32).round() as i32).max(py0 + 1);
     let out_w = (px1 - px0).max(1) as u32;
     let out_h = (py1 - py0).max(1) as u32;
-    let mut out = Buffer::new(out_w, out_h);
-    for y in 0..out_h {
-        for x in 0..out_w {
-            let p = get_px(buf, px0 + x as i32, py0 + y as i32);
-            set_px(&mut out, x, y, p);
-        }
-    }
-    out
+    par_build(out_w, out_h, |x, y| get_px(buf, px0 + x as i32, py0 + y as i32))
 }
 
 /// Repeats the image `repeat_x` times horizontally and `repeat_y` times
@@ -872,16 +857,7 @@ pub fn tile(buf: &Buffer, repeat_x: u32, repeat_y: u32) -> Buffer {
     let ry = repeat_y.max(1);
     let out_w = w.saturating_mul(rx).max(1);
     let out_h = h.saturating_mul(ry).max(1);
-    let mut out = Buffer::new(out_w, out_h);
-    for y in 0..out_h {
-        let sy = y % h.max(1);
-        for x in 0..out_w {
-            let sx = x % w.max(1);
-            let p = get_px(buf, sx as i32, sy as i32);
-            set_px(&mut out, x, y, p);
-        }
-    }
-    out
+    par_build(out_w, out_h, |x, y| get_px(buf, (x % w.max(1)) as i32, (y % h.max(1)) as i32))
 }
 
 /// The standard photo-editor "Levels" remap: `black_point`/`white_point`
@@ -905,35 +881,31 @@ pub fn levels(
     mod_gamma: Modulation,
 ) -> Buffer {
     let (w, h) = (buf.width, buf.height);
-    let mut out = Buffer::new(w, h);
-    for y in 0..h {
-        for x in 0..w {
-            let local_black_point = match mod_black {
-                Some((m, mw, mh)) => black_point * sample_modulation(m, mw, mh, x, y, w, h),
-                None => black_point,
-            };
-            let local_white_point = match mod_white {
-                Some((m, mw, mh)) => white_point * sample_modulation(m, mw, mh, x, y, w, h),
-                None => white_point,
-            };
-            let local_gamma = match mod_gamma {
-                Some((m, mw, mh)) => gamma * sample_modulation(m, mw, mh, x, y, w, h),
-                None => gamma,
-            };
-            let black = local_black_point.min(local_white_point - 0.001);
-            let white = local_white_point.max(black + 0.001);
-            let inv_gamma = 1.0 / local_gamma.max(0.01);
-            let p = get_px(buf, x as i32, y as i32);
-            let mut out_px = [0.0f32; 4];
-            for c in 0..3 {
-                let normalized = ((p[c] - black) / (white - black)).clamp(0.0, 1.0);
-                out_px[c] = normalized.powf(inv_gamma);
-            }
-            out_px[3] = p[3];
-            set_px(&mut out, x, y, out_px);
+    par_build(w, h, |x, y| {
+        let local_black_point = match mod_black {
+            Some((m, mw, mh)) => black_point * sample_modulation(m, mw, mh, x, y, w, h),
+            None => black_point,
+        };
+        let local_white_point = match mod_white {
+            Some((m, mw, mh)) => white_point * sample_modulation(m, mw, mh, x, y, w, h),
+            None => white_point,
+        };
+        let local_gamma = match mod_gamma {
+            Some((m, mw, mh)) => gamma * sample_modulation(m, mw, mh, x, y, w, h),
+            None => gamma,
+        };
+        let black = local_black_point.min(local_white_point - 0.001);
+        let white = local_white_point.max(black + 0.001);
+        let inv_gamma = 1.0 / local_gamma.max(0.01);
+        let p = get_px(buf, x as i32, y as i32);
+        let mut out_px = [0.0f32; 4];
+        for c in 0..3 {
+            let normalized = ((p[c] - black) / (white - black)).clamp(0.0, 1.0);
+            out_px[c] = normalized.powf(inv_gamma);
         }
-    }
-    out
+        out_px[3] = p[3];
+        out_px
+    })
 }
 
 /// A plain hard black/white cutoff at luminance `threshold` -- no
@@ -943,20 +915,16 @@ pub fn levels(
 /// behavior.
 pub fn threshold_hard(buf: &Buffer, threshold: f32, modulation: Modulation) -> Buffer {
     let (w, h) = (buf.width, buf.height);
-    let mut out = Buffer::new(w, h);
-    for y in 0..h {
-        for x in 0..w {
-            let local_threshold = match modulation {
-                Some((m, mw, mh)) => threshold * sample_modulation(m, mw, mh, x, y, w, h),
-                None => threshold,
-            };
-            let p = get_px(buf, x as i32, y as i32);
-            let luma = 0.299 * p[0] + 0.587 * p[1] + 0.114 * p[2];
-            let v = if luma >= local_threshold { 1.0 } else { 0.0 };
-            set_px(&mut out, x, y, [v, v, v, p[3]]);
-        }
-    }
-    out
+    par_build(w, h, |x, y| {
+        let local_threshold = match modulation {
+            Some((m, mw, mh)) => threshold * sample_modulation(m, mw, mh, x, y, w, h),
+            None => threshold,
+        };
+        let p = get_px(buf, x as i32, y as i32);
+        let luma = 0.299 * p[0] + 0.587 * p[1] + 0.114 * p[2];
+        let v = if luma >= local_threshold { 1.0 } else { 0.0 };
+        [v, v, v, p[3]]
+    })
 }
 
 /// Directional edge-relief filter: for each pixel, compares luminance
@@ -967,26 +935,115 @@ pub fn threshold_hard(buf: &Buffer, threshold: f32, modulation: Modulation) -> B
 /// direction; this can).
 pub fn emboss(buf: &Buffer, strength: f32, angle_deg: f32, mod_strength: Modulation) -> Buffer {
     let (w, h) = (buf.width, buf.height);
-    let mut out = Buffer::new(w, h);
     let angle = angle_deg.to_radians();
     let (ox, oy) = (angle.cos().round() as i32, angle.sin().round() as i32);
     let (ox, oy) = if ox == 0 && oy == 0 { (1, 0) } else { (ox, oy) };
+    par_build(w, h, |x, y| {
+        let a = get_px(buf, x as i32 + ox, y as i32 + oy);
+        let b = get_px(buf, x as i32 - ox, y as i32 - oy);
+        let la = 0.299 * a[0] + 0.587 * a[1] + 0.114 * a[2];
+        let lb = 0.299 * b[0] + 0.587 * b[1] + 0.114 * b[2];
+        let local_strength = match mod_strength {
+            Some((m, mw, mh)) => strength * sample_modulation(m, mw, mh, x, y, w, h),
+            None => strength,
+        };
+        let diff = (la - lb) * local_strength;
+        let v = (0.5 + diff).clamp(0.0, 1.0);
+        let alpha = get_px(buf, x as i32, y as i32)[3];
+        [v, v, v, alpha]
+    })
+}
 
-    for y in 0..h {
-        for x in 0..w {
-            let a = get_px(buf, x as i32 + ox, y as i32 + oy);
-            let b = get_px(buf, x as i32 - ox, y as i32 - oy);
-            let la = 0.299 * a[0] + 0.587 * a[1] + 0.114 * a[2];
-            let lb = 0.299 * b[0] + 0.587 * b[1] + 0.114 * b[2];
-            let local_strength = match mod_strength {
-                Some((m, mw, mh)) => strength * sample_modulation(m, mw, mh, x, y, w, h),
-                None => strength,
-            };
-            let diff = (la - lb) * local_strength;
-            let v = (0.5 + diff).clamp(0.0, 1.0);
-            let alpha = get_px(buf, x as i32, y as i32)[3];
-            set_px(&mut out, x, y, [v, v, v, alpha]);
-        }
+/// Polar-coordinate warp. `to_polar` wraps the rectangular image around a
+/// circle (rows become rings, columns become angles); when false it does
+/// the inverse, unwrapping a circular image back into a strip. `cx`/`cy`
+/// are the normalized center. Turns straight Stripes/Contour/Line output
+/// into radial/circular patterns.
+pub fn polar_coords(buf: &Buffer, to_polar: bool, cx: f32, cy: f32) -> Buffer {
+    let (w, h) = (buf.width, buf.height);
+    if w == 0 || h == 0 {
+        return buf.clone();
     }
-    out
+    let (fw, fh) = (w as f32, h as f32);
+    let (ccx, ccy) = (cx * fw, cy * fh);
+    let maxr = (fw.min(fh) * 0.5).max(1.0);
+    let tau = std::f32::consts::TAU;
+    par_build(w, h, |x, y| {
+        if to_polar {
+            let dx = x as f32 - ccx;
+            let dy = y as f32 - ccy;
+            let r = (dx * dx + dy * dy).sqrt() / maxr;
+            let a = dy.atan2(dx) / tau + 0.5;
+            get_px(buf, (a * fw).round() as i32, (r * fh).round() as i32)
+        } else {
+            let a = (x as f32 / fw) * tau;
+            let r = (y as f32 / fh) * maxr;
+            get_px(buf, (ccx + a.cos() * r).round() as i32, (ccy + a.sin() * r).round() as i32)
+        }
+    })
+}
+
+/// Kaleidoscope / radial mirror: fold the image into `segments` mirrored
+/// wedges around `cx`/`cy`, rotated by `angle_deg`. One source wedge is
+/// reflected around the circle for the classic symmetric look.
+pub fn kaleidoscope(buf: &Buffer, segments: u32, angle_deg: f32, cx: f32, cy: f32) -> Buffer {
+    let (w, h) = (buf.width, buf.height);
+    if w == 0 || h == 0 {
+        return buf.clone();
+    }
+    let seg = segments.max(1);
+    let wedge = std::f32::consts::TAU / seg as f32;
+    let off = angle_deg.to_radians();
+    let (ccx, ccy) = (cx * w as f32, cy * h as f32);
+    par_build(w, h, |x, y| {
+        let dx = x as f32 - ccx;
+        let dy = y as f32 - ccy;
+        let r = (dx * dx + dy * dy).sqrt();
+        let mut a = (dy.atan2(dx) - off).rem_euclid(2.0 * wedge);
+        if a > wedge {
+            a = 2.0 * wedge - a; // mirror within the wedge pair
+        }
+        a += off;
+        let sx = ccx + a.cos() * r;
+        let sy = ccy + a.sin() * r;
+        get_px(buf, sx.round() as i32, sy.round() as i32)
+    })
+}
+
+/// Twirl / swirl: rotate the image around `cx`/`cy` by an angle that
+/// falls off from `strength_deg` at the center to zero at `radius`
+/// (normalized to the shorter side). `modulation`, if given, scales the
+/// strength per pixel (standard modulation input).
+pub fn twirl(
+    buf: &Buffer,
+    strength_deg: f32,
+    radius: f32,
+    cx: f32,
+    cy: f32,
+    modulation: Option<(&[f32], u32, u32)>,
+) -> Buffer {
+    let (w, h) = (buf.width, buf.height);
+    if w == 0 || h == 0 {
+        return buf.clone();
+    }
+    let (ccx, ccy) = (cx * w as f32, cy * h as f32);
+    let maxr = (radius.max(0.01) * (w.min(h) as f32) * 0.5).max(1.0);
+    let strength = strength_deg.to_radians();
+    par_build(w, h, |x, y| {
+        let dx = x as f32 - ccx;
+        let dy = y as f32 - ccy;
+        let d = (dx * dx + dy * dy).sqrt();
+        let m = match modulation {
+            Some((map, mw, mh)) => sample_modulation(map, mw, mh, x, y, w, h),
+            None => 1.0,
+        };
+        let t = (1.0 - d / maxr).max(0.0);
+        let ang = strength * t * t * m;
+        let (s, co) = ang.sin_cos();
+        // Rotate the sample position backward so output pixels pull from
+        // the un-rotated source.
+        let sx = ccx + dx * co - dy * s;
+        let sy = ccy + dx * s + dy * co;
+        get_px(buf, sx.round() as i32, sy.round() as i32)
+    })
 }

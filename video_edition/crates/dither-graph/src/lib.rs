@@ -13,5 +13,5 @@ pub mod value;
 
 pub use gpu::GpuAccelerator;
 pub use graph::{Graph, GraphError, InputRef, NodeId};
-pub use node::{ConvertKind, NodeError, NodeKind};
-pub use value::{ModulationMap, PatternMatrix, Value};
+pub use node::{ConvertKind, MoshCapture, NodeError, NodeKind};
+pub use value::{ImageRef, ModulationMap, PatternMatrix, Value};

@@ -10,3 +10,9 @@ dither_video_*/
 *~
 .idea/
 .vscode/
+
+# Bundled ffmpeg/ffprobe binaries (large, separately licensed -- see vendor/README.txt)
+**/vendor/ffmpeg
+**/vendor/ffprobe
+# Packaged app output
+**/dist/

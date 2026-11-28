@@ -1,0 +1,19 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/dither-core",
+    "crates/dither-graph",
+    "crates/dither-app",
+]
+
+# Image code is unusably slow unoptimised; optimise dependencies even in
+# debug builds so `cargo run` is responsive while staying quick to rebuild.
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+opt-level = 3
+lto = true
+
+[patch.crates-io]
+egui_node_editor = { path = "third_party/egui_node_editor" }

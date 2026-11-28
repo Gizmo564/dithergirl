@@ -5,6 +5,7 @@
 //! type (defined in `dither-graph`'s `Value` but previously unused by
 //! any node) actually load-bearing.
 
+use rayon::prelude::*;
 use crate::Buffer;
 use super::ordered::bayer_matrix;
 
@@ -171,13 +172,13 @@ pub fn palette_quantize(buf: &Buffer, palette: &[[f32; 4]]) -> Buffer {
         return buf.clone();
     }
     let mut out = buf.clone();
-    for px in out.pixels.chunks_exact_mut(4) {
+    out.pixels.par_chunks_exact_mut(4).for_each(|px| {
         let target = [px[0] as f32 / 255.0, px[1] as f32 / 255.0, px[2] as f32 / 255.0];
         let nearest = nearest_color(palette, target);
         px[0] = (nearest[0].clamp(0.0, 1.0) * 255.0).round() as u8;
         px[1] = (nearest[1].clamp(0.0, 1.0) * 255.0).round() as u8;
         px[2] = (nearest[2].clamp(0.0, 1.0) * 255.0).round() as u8;
-    }
+    });
     out
 }
 
@@ -225,30 +226,47 @@ pub fn yliluoma_dither(buf: &Buffer, palette: &[[f32; 4]], matrix_size: u32) -> 
     let n = matrix_size.max(2) as usize;
     let candidate_count = (n * n).clamp(2, 64);
     let matrix = bayer_matrix(matrix_size.max(2));
-    let (w, h) = (buf.width, buf.height);
+    let w = buf.width.max(1) as usize;
+    let target_of = |k: [u8; 3]| [k[0] as f32 / 255.0, k[1] as f32 / 255.0, k[2] as f32 / 255.0];
+
+    // Flat-colored regions (skies, backgrounds, generator output) repeat
+    // the same color a lot, so precompute each *unique* color's candidate
+    // list once -- in parallel. Photos can have hundreds of thousands of
+    // unique colors, so past a cap we skip the table (it would cost
+    // gigabytes) and compute per pixel instead, still in parallel.
+    let mut keys: Vec<[u8; 3]> = buf.pixels.chunks_exact(4).map(|p| [p[0], p[1], p[2]]).collect();
+    keys.sort_unstable();
+    keys.dedup();
+    const MAX_CACHED: usize = 65_536;
+    let cache: Option<std::collections::HashMap<[u8; 3], Vec<[f32; 4]>>> = if keys.len() <= MAX_CACHED {
+        Some(
+            keys.into_par_iter()
+                .map(|k| (k, greedy_candidates(palette, target_of(k), candidate_count)))
+                .collect(),
+        )
+    } else {
+        None
+    };
+
     let mut out = buf.clone();
-
-    // Cache candidate lists per unique source color so a flat-colored
-    // region (very common -- skies, backgrounds, generator output)
-    // doesn't repeat the same greedy search per pixel.
-    let mut cache: std::collections::HashMap<[u8; 3], Vec<[f32; 4]>> = std::collections::HashMap::new();
-
-    for y in 0..h as usize {
-        for x in 0..w as usize {
-            let idx = ((y as u32 * w + x as u32) * 4) as usize;
-            let key = [buf.pixels[idx], buf.pixels[idx + 1], buf.pixels[idx + 2]];
-            let candidates = cache.entry(key).or_insert_with(|| {
-                let target = [key[0] as f32 / 255.0, key[1] as f32 / 255.0, key[2] as f32 / 255.0];
-                greedy_candidates(palette, target, candidate_count)
-            });
-            let threshold = matrix[y % n][x % n];
-            let pick = ((threshold * candidates.len() as f32) as usize).min(candidates.len() - 1);
-            let chosen = candidates[pick];
-            out.pixels[idx] = (chosen[0].clamp(0.0, 1.0) * 255.0).round() as u8;
-            out.pixels[idx + 1] = (chosen[1].clamp(0.0, 1.0) * 255.0).round() as u8;
-            out.pixels[idx + 2] = (chosen[2].clamp(0.0, 1.0) * 255.0).round() as u8;
-        }
-    }
+    out.pixels.par_chunks_exact_mut(4).enumerate().for_each(|(i, px)| {
+        let (x, y) = (i % w, i / w);
+        let key = [px[0], px[1], px[2]];
+        let owned;
+        let candidates: &Vec<[f32; 4]> = match &cache {
+            Some(c) => &c[&key],
+            None => {
+                owned = greedy_candidates(palette, target_of(key), candidate_count);
+                &owned
+            }
+        };
+        let threshold = matrix[y % n][x % n];
+        let pick = ((threshold * candidates.len() as f32) as usize).min(candidates.len() - 1);
+        let chosen = candidates[pick];
+        px[0] = (chosen[0].clamp(0.0, 1.0) * 255.0).round() as u8;
+        px[1] = (chosen[1].clamp(0.0, 1.0) * 255.0).round() as u8;
+        px[2] = (chosen[2].clamp(0.0, 1.0) * 255.0).round() as u8;
+    });
     out
 }
 
@@ -287,4 +305,79 @@ fn greedy_candidates(palette: &[[f32; 4]], target: [f32; 3], count: usize) -> Ve
         la.partial_cmp(&lb).unwrap_or(std::cmp::Ordering::Equal)
     });
     chosen
+}
+
+use serde::{Deserialize, Serialize};
+
+/// Built-in retro palettes, so palette dithering doesn't depend on
+/// extracting colors from an image. Feed the output of `builtin_palette`
+/// into Palette Quantize / Palette Dither.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PalettePreset {
+    BlackWhite,
+    GameBoy,
+    Cga,
+    Pico8,
+    Cmyk,
+    Grayscale4,
+    Sepia,
+    Teletext,
+}
+
+impl PalettePreset {
+    pub const ALL: [PalettePreset; 8] = [
+        PalettePreset::BlackWhite,
+        PalettePreset::GameBoy,
+        PalettePreset::Cga,
+        PalettePreset::Pico8,
+        PalettePreset::Cmyk,
+        PalettePreset::Grayscale4,
+        PalettePreset::Sepia,
+        PalettePreset::Teletext,
+    ];
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            PalettePreset::BlackWhite => "Black & White",
+            PalettePreset::GameBoy => "Game Boy",
+            PalettePreset::Cga => "CGA",
+            PalettePreset::Pico8 => "PICO-8",
+            PalettePreset::Cmyk => "CMYK",
+            PalettePreset::Grayscale4 => "Grayscale (4)",
+            PalettePreset::Sepia => "Sepia",
+            PalettePreset::Teletext => "Teletext",
+        }
+    }
+}
+
+fn hexes(list: &[u32]) -> Vec<[f32; 4]> {
+    list.iter()
+        .map(|&h| {
+            [
+                ((h >> 16) & 0xFF) as f32 / 255.0,
+                ((h >> 8) & 0xFF) as f32 / 255.0,
+                (h & 0xFF) as f32 / 255.0,
+                1.0,
+            ]
+        })
+        .collect()
+}
+
+/// A ready-made palette (list of RGBA colors).
+pub fn builtin_palette(preset: PalettePreset) -> Vec<[f32; 4]> {
+    match preset {
+        PalettePreset::BlackWhite => hexes(&[0x000000, 0xFFFFFF]),
+        PalettePreset::GameBoy => hexes(&[0x0F380F, 0x306230, 0x8BAC0F, 0x9BBC0F]),
+        PalettePreset::Cga => hexes(&[0x000000, 0x55FFFF, 0xFF55FF, 0xFFFFFF]),
+        PalettePreset::Pico8 => hexes(&[
+            0x000000, 0x1D2B53, 0x7E2553, 0x008751, 0xAB5236, 0x5F574F, 0xC2C3C7, 0xFFF1E8, 0xFF004D, 0xFFA300,
+            0xFFEC27, 0x00E436, 0x29ADFF, 0x83769C, 0xFF77A8, 0xFFCCAA,
+        ]),
+        PalettePreset::Cmyk => hexes(&[0x000000, 0x00FFFF, 0xFF00FF, 0xFFFF00, 0xFFFFFF]),
+        PalettePreset::Grayscale4 => hexes(&[0x000000, 0x555555, 0xAAAAAA, 0xFFFFFF]),
+        PalettePreset::Sepia => hexes(&[0x2B1D0E, 0x7A5230, 0xC0A080, 0xF4ECD8]),
+        PalettePreset::Teletext => hexes(&[
+            0x000000, 0xFF0000, 0x00FF00, 0xFFFF00, 0x0000FF, 0xFF00FF, 0x00FFFF, 0xFFFFFF,
+        ]),
+    }
 }

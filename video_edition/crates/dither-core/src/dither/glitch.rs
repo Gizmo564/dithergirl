@@ -7,6 +7,8 @@ use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 
 use crate::buffer::Buffer;
+use rayon::prelude::*;
+use super::filters::sample_modulation;
 
 /// Classic "RGB split" glitch: shifts each color channel by its own
 /// `(dx, dy)` pixel offset, wrapping at the image edges rather than
@@ -14,30 +16,25 @@ use crate::buffer::Buffer;
 pub fn channel_shift(buf: &Buffer, shift_r: (i32, i32), shift_g: (i32, i32), shift_b: (i32, i32)) -> Buffer {
     let w = buf.width as i32;
     let h = buf.height as i32;
-    let mut out = Buffer::new(buf.width, buf.height);
-
     if w == 0 || h == 0 {
-        return out;
+        return Buffer::new(buf.width, buf.height);
     }
-
     let sample_channel = |dx: i32, dy: i32, x: i32, y: i32, channel: usize| -> u8 {
         let sx = (x - dx).rem_euclid(w);
         let sy = (y - dy).rem_euclid(h);
         let idx = ((sy * w + sx) * 4) as usize;
         buf.pixels[idx + channel]
     };
-
-    for y in 0..h {
-        for x in 0..w {
-            let o = ((y * w + x) * 4) as usize;
-            out.pixels[o] = sample_channel(shift_r.0, shift_r.1, x, y, 0);
-            out.pixels[o + 1] = sample_channel(shift_g.0, shift_g.1, x, y, 1);
-            out.pixels[o + 2] = sample_channel(shift_b.0, shift_b.1, x, y, 2);
-            out.pixels[o + 3] = buf.pixels[o + 3];
-        }
-    }
-
-    out
+    crate::dither::filters::par_build_u8(buf.width, buf.height, |xu, yu| {
+        let (x, y) = (xu as i32, yu as i32);
+        let o = ((y * w + x) * 4) as usize;
+        [
+            sample_channel(shift_r.0, shift_r.1, x, y, 0),
+            sample_channel(shift_g.0, shift_g.1, x, y, 1),
+            sample_channel(shift_b.0, shift_b.1, x, y, 2),
+            buf.pixels[o + 3],
+        ]
+    })
 }
 
 fn luminance_u8(px: &[u8]) -> f32 {
@@ -55,51 +52,40 @@ pub fn pixel_sort(buf: &Buffer, threshold_low: f32, threshold_high: f32, vertica
     let mut out = buf.clone();
     let w = buf.width as usize;
     let h = buf.height as usize;
-    let (lo, hi) = (threshold_low.min(threshold_high), threshold_low.max(threshold_high));
-
-    if vertical {
-        for x in 0..w {
-            let mut y = 0;
-            while y < h {
-                let idx = (y * w + x) * 4;
-                if !(lo..=hi).contains(&luminance_u8(&out.pixels[idx..idx + 4])) {
-                    y += 1;
-                    continue;
-                }
-                let start = y;
-                while y < h {
-                    let idx = (y * w + x) * 4;
-                    if !(lo..=hi).contains(&luminance_u8(&out.pixels[idx..idx + 4])) {
-                        break;
-                    }
-                    y += 1;
-                }
-                sort_run(&mut out.pixels, w, |i| (i * w + x) * 4, start, y);
-            }
-        }
-    } else {
-        for row in 0..h {
-            let mut x = 0;
-            while x < w {
-                let idx = (row * w + x) * 4;
-                if !(lo..=hi).contains(&luminance_u8(&out.pixels[idx..idx + 4])) {
-                    x += 1;
-                    continue;
-                }
-                let start = x;
-                while x < w {
-                    let idx = (row * w + x) * 4;
-                    if !(lo..=hi).contains(&luminance_u8(&out.pixels[idx..idx + 4])) {
-                        break;
-                    }
-                    x += 1;
-                }
-                sort_run(&mut out.pixels, w, |i| (row * w + i) * 4, start, x);
-            }
-        }
+    if w == 0 || h == 0 {
+        return out;
     }
-
+    let (lo, hi) = (threshold_low.min(threshold_high), threshold_low.max(threshold_high));
+    if vertical {
+        // Columns become rows after a transpose, so both modes share the
+        // same parallel per-row sorter.
+        let mut t = crate::dither::filters::transpose_rgba(&buf.pixels, w, h);
+        t.par_chunks_mut(h * 4).for_each(|row| sort_row_runs(row, lo, hi));
+        out.pixels = crate::dither::filters::transpose_rgba(&t, h, w);
+    } else {
+        out.pixels.par_chunks_mut(w * 4).for_each(|row| sort_row_runs(row, lo, hi));
+    }
     out
+}
+
+/// Find every run of in-band pixels in one row (an RGBA byte slice) and
+/// sort each run by luminance. Rows are independent, so `pixel_sort`
+/// runs one of these per row in parallel.
+fn sort_row_runs(row: &mut [u8], lo: f32, hi: f32) {
+    let n = row.len() / 4;
+    let in_band = |row: &[u8], i: usize| (lo..=hi).contains(&luminance_u8(&row[i * 4..i * 4 + 4]));
+    let mut x = 0;
+    while x < n {
+        if !in_band(&*row, x) {
+            x += 1;
+            continue;
+        }
+        let start = x;
+        while x < n && in_band(&*row, x) {
+            x += 1;
+        }
+        sort_run(row, 0, |i| i * 4, start, x);
+    }
 }
 
 /// Sorts one contiguous run `[start, end)` of pixels by luminance,
@@ -177,24 +163,7 @@ pub fn block_displace(buf: &Buffer, block_size: u32, max_offset: u32, seed: u32)
     out
 }
 
-/// Adds uniform random noise (same random delta applied to R/G/B so the
-/// noise reads as luminance grain rather than color speckle) to every
-/// pixel. `amount` in `[0, 1]` scales the maximum per-pixel delta;
-/// `seed` makes it reproducible.
-/// Resamples a `mw x mh` modulation map (e.g. a `Sensor` reading) to a
-/// coordinate in a `w x h` target, nearest-sampled so a differently
-/// sized modulation source still lines up proportionally. Local copy of
-/// the same technique `filters.rs`'s `sample_modulation` and
-/// `color::mask_blend` already use -- see those for the "why duplicate
-/// instead of share" convention this crate follows for tiny helpers.
-fn sample_modulation(map: &[f32], mw: u32, mh: u32, x: u32, y: u32, w: u32, h: u32) -> f32 {
-    if mw == 0 || mh == 0 || w == 0 || h == 0 {
-        return 1.0;
-    }
-    let mx = (x * mw / w).min(mw - 1);
-    let my = (y * mh / h).min(mh - 1);
-    map[(my * mw + mx) as usize]
-}
+
 
 /// Adds per-pixel white noise. `amount` is the base noise strength
 /// (`0..1`, scaled to a max +/-255*amount delta per channel).

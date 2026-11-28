@@ -1,5 +1,6 @@
 use super::error_diffusion::Kernel;
 use crate::Buffer;
+use rayon::prelude::*;
 
 /// Multi-level ("multi-bit"/grayscale) error-diffusion dithering: the
 /// same neighbor-error-spreading approach as `error_diffusion::diffuse`,
@@ -52,26 +53,24 @@ pub fn quantize_diffuse(gray: &[f32], width: u32, height: u32, levels: u32, kern
 /// passes through unquantized.
 pub fn color_dither(buf: &Buffer, levels: u32, kernel: Kernel) -> Buffer {
     let (w, h) = (buf.width, buf.height);
-    let n = (w * h) as usize;
-    let mut r = vec![0.0f32; n];
-    let mut g = vec![0.0f32; n];
-    let mut b = vec![0.0f32; n];
-    for (i, px) in buf.pixels.chunks_exact(4).enumerate() {
-        r[i] = px[0] as f32 / 255.0;
-        g[i] = px[1] as f32 / 255.0;
-        b[i] = px[2] as f32 / 255.0;
-    }
-    let r_out = quantize_diffuse(&r, w, h, levels, kernel);
-    let g_out = quantize_diffuse(&g, w, h, levels, kernel);
-    let b_out = quantize_diffuse(&b, w, h, levels, kernel);
-
+    let channel = |c: usize| -> Vec<f32> { buf.pixels.par_chunks_exact(4).map(|px| px[c] as f32 / 255.0).collect() };
+    // Each channel's error diffusion is inherently serial, but the three
+    // channels are independent -- run them concurrently.
+    let (r_out, (g_out, b_out)) = rayon::join(
+        || quantize_diffuse(&channel(0), w, h, levels, kernel),
+        || {
+            rayon::join(
+                || quantize_diffuse(&channel(1), w, h, levels, kernel),
+                || quantize_diffuse(&channel(2), w, h, levels, kernel),
+            )
+        },
+    );
     let mut out = buf.clone();
-    for i in 0..n {
-        let o = i * 4;
-        out.pixels[o] = (r_out[i].clamp(0.0, 1.0) * 255.0).round() as u8;
-        out.pixels[o + 1] = (g_out[i].clamp(0.0, 1.0) * 255.0).round() as u8;
-        out.pixels[o + 2] = (b_out[i].clamp(0.0, 1.0) * 255.0).round() as u8;
-        // alpha (out.pixels[o + 3]) left as cloned from buf, unquantized.
-    }
+    out.pixels.par_chunks_exact_mut(4).enumerate().for_each(|(i, px)| {
+        px[0] = (r_out[i].clamp(0.0, 1.0) * 255.0).round() as u8;
+        px[1] = (g_out[i].clamp(0.0, 1.0) * 255.0).round() as u8;
+        px[2] = (b_out[i].clamp(0.0, 1.0) * 255.0).round() as u8;
+        // alpha left as cloned from buf, unquantized.
+    });
     out
 }

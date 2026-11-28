@@ -25,7 +25,7 @@ use dither_core::dither::filters::FlipRotateMode;
 
 use crate::node_editor::{EditorDataType, EditorNodeTemplate, KernelChoice};
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ProjectFile {
     /// Bumped if this format ever needs a breaking change; unrecognized
     /// versions should be rejected with a clear error rather than
@@ -38,6 +38,12 @@ pub struct ProjectFile {
     pub active_output: Option<usize>,
     pub nodes: Vec<ProjectNode>,
     pub connections: Vec<ProjectConnection>,
+    /// Global linear-light (gamma-correct) dithering toggle.
+    #[serde(default)]
+    pub linear_dither: bool,
+    /// Global soundtrack (Video panel).
+    #[serde(default)]
+    pub soundtrack_path: Option<PathBuf>,
 }
 
 impl ProjectFile {
@@ -80,9 +86,13 @@ impl ProjectFile {
 /// this node's index within the project's own `nodes` list -- purely a
 /// local numbering scheme so `ProjectConnection` can reference nodes
 /// without depending on `egui_node_editor`'s slotmap-based `NodeId`.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ProjectNode {
     pub id: usize,
+    /// The node's stable session identity (see `EditorNodeData::uid`);
+    /// `0` in files saved before it existed.
+    #[serde(default)]
+    pub uid: u64,
     pub template: EditorNodeTemplate,
     pub x: f32,
     pub y: f32,
@@ -186,9 +196,565 @@ pub struct ProjectNode {
     pub mod_b_const: f32,
     pub mod_mix: f32,
     pub show_modulation: bool,
+    /// Curve node keyframe control points `(time, value)`.
+    #[serde(default = "default_curve_points")]
+    pub curve_points: Vec<(f32, f32)>,
+    #[serde(default = "d_contour_bands")]
+    pub contour_bands: u32,
+    #[serde(default = "d_one")]
+    pub contour_thickness: u32,
+    #[serde(default)]
+    pub contour_invert: bool,
+    #[serde(default = "d_six")]
+    pub halftone_cell: u32,
+    #[serde(default = "d_45")]
+    pub halftone_angle: f32,
+    #[serde(default)]
+    pub halftone_invert: bool,
+    #[serde(default = "d_two_f")]
+    pub chroma_amount: f32,
+    #[serde(default = "d_bloom_threshold")]
+    pub bloom_threshold: f32,
+    #[serde(default = "d_one_f")]
+    pub bloom_intensity: f32,
+    #[serde(default = "d_channel_kind")]
+    pub channel_kind: dither_core::dither::effects::ChannelKind,
+    #[serde(default = "d_join_mode")]
+    pub join_mode: dither_core::dither::effects::JoinMode,
+    #[serde(default = "d_palette_preset")]
+    pub palette_preset: dither_core::dither::palette::PalettePreset,
+    #[serde(default = "d_six")]
+    pub cmyk_cell: u32,
+    #[serde(default)]
+    pub error_serpentine: bool,
+    #[serde(default = "d_six")]
+    pub flow_spacing: u32,
+    #[serde(default = "d_flow_length")]
+    pub flow_length: f32,
+    #[serde(default)]
+    pub flow_invert: bool,
+    #[serde(default = "d_ascii_cell")]
+    pub ascii_cell: u32,
+    #[serde(default)]
+    pub ascii_invert: bool,
+    #[serde(default = "d_jpeg_quality")]
+    pub jpeg_quality: f32,
+    #[serde(default)]
+    pub jpeg_block_shift: u32,
+    #[serde(default)]
+    pub jpeg_corruption: f32,
+    #[serde(default = "d_one")]
+    pub jpeg_seed: u32,
+    #[serde(default = "d_line_spacing")]
+    pub line_spacing: u32,
+    #[serde(default = "d_two")]
+    pub line_thickness: u32,
+    #[serde(default = "d_line_amount")]
+    pub line_amount: f32,
+    #[serde(default)]
+    pub line_vertical: bool,
+    #[serde(default)]
+    pub line_invert: bool,
+    #[serde(default)]
+    pub line_dot_spacing: u32,
+    #[serde(default)]
+    pub line_noise_amount: f32,
+    #[serde(default = "d_line_noise_length")]
+    pub line_noise_length: f32,
+    #[serde(default = "d_line_noise_speed")]
+    pub line_noise_speed: f32,
+    #[serde(default = "d_line_noise_spike")]
+    pub line_noise_spike: f32,
+    #[serde(default = "d_one")]
+    pub line_noise_seed: u32,
+    #[serde(default)]
+    pub bypassed: bool,
+    /// Effect mask settings (see `EditorNodeData::effect_mask_*`).
+    #[serde(default)]
+    pub effect_mask_invert: bool,
+    #[serde(default)]
+    pub effect_mask_feather: f32,
+    #[serde(default = "d_one_f")]
+    pub effect_mask_amount: f32,
+    #[serde(default)]
+    pub switch_use_b: bool,
+    #[serde(default = "default_curve_points")]
+    pub tone_curve_points: Vec<(f32, f32)>,
+    #[serde(default = "d_tone_channel")]
+    pub tone_channel: dither_core::dither::effects::ToneChannel,
+    #[serde(default = "d_halftone_shape")]
+    pub halftone_shape: dither_core::dither::effects::HalftoneShape,
+    #[serde(default = "d_half")]
+    pub warp_cx: f32,
+    #[serde(default = "d_half")]
+    pub warp_cy: f32,
+    #[serde(default = "d_true")]
+    pub polar_to_polar: bool,
+    #[serde(default = "d_six")]
+    pub kaleido_segments: u32,
+    #[serde(default)]
+    pub kaleido_angle: f32,
+    #[serde(default = "d_twirl_strength")]
+    pub twirl_strength: f32,
+    #[serde(default = "d_twirl_radius")]
+    pub twirl_radius: f32,
+    #[serde(default = "d_temporal_scale")]
+    pub temporal_scale: u32,
+    #[serde(default = "d_one")]
+    pub temporal_seed: u32,
+    #[serde(default = "d_one_f")]
+    pub temporal_speed: f32,
+    #[serde(default = "d_feedback_decay")]
+    pub feedback_decay: f32,
+    #[serde(default = "d_feedback_mode")]
+    pub feedback_mode: dither_core::dither::effects::FeedbackMode,
+    #[serde(default = "d_mosh_block")]
+    pub mosh_block: u32,
+    #[serde(default = "d_mosh_search")]
+    pub mosh_search: u32,
+    #[serde(default = "d_one_f")]
+    pub mosh_amplify: f32,
+    #[serde(default)]
+    pub mosh_residual: f32,
+    #[serde(default)]
+    pub mosh_heal: f32,
+    #[serde(default)]
+    pub mosh_start: u32,
+    #[serde(default)]
+    pub mosh_refresh: u32,
+    #[serde(default = "d_modmix_mode")]
+    pub modmix_mode: dither_core::dither::crossmod::MixMode,
+    #[serde(default = "d_one_f")]
+    pub modmix_amount: f32,
+    #[serde(default)]
+    pub modmix_invert: bool,
+    #[serde(default = "d_sig_op")]
+    pub sig_op: dither_core::dither::crossmod::SignalOp,
+    #[serde(default = "d_one_f")]
+    pub sig_depth: f32,
+    #[serde(default = "d_sig_freq")]
+    pub sig_freq: f32,
+    #[serde(default)]
+    pub sig_angle: f32,
+    #[serde(default = "d_xfer_mode")]
+    pub xfer_mode: dither_core::dither::crossmod::TransferMode,
+    #[serde(default = "d_one_f")]
+    pub xfer_amount: f32,
+    #[serde(default = "d_xfer_radius")]
+    pub xfer_radius: u32,
+    #[serde(default = "d_lfo_shape")]
+    pub lfo_shape: dither_core::dither::signals::LfoShape,
+    #[serde(default = "d_one_f")]
+    pub lfo_rate: f32,
+    #[serde(default)]
+    pub lfo_phase: f32,
+    #[serde(default = "d_half")]
+    pub lfo_duty: f32,
+    #[serde(default)]
+    pub lfo_min: f32,
+    #[serde(default = "d_one_f")]
+    pub lfo_max: f32,
+    #[serde(default = "d_one")]
+    pub lfo_seed: u32,
+    #[serde(default = "d_half")]
+    pub beat_sensitivity: f32,
+    #[serde(default = "d_beat_gap")]
+    pub beat_min_gap: f32,
+    #[serde(default)]
+    pub beat_use_bpm: bool,
+    #[serde(default = "d_bpm")]
+    pub beat_bpm: f32,
+    #[serde(default = "d_beat_attack")]
+    pub beat_attack: f32,
+    #[serde(default = "d_beat_decay")]
+    pub beat_decay: f32,
+    #[serde(default = "d_stats_kind")]
+    pub stats_kind: dither_core::dither::signals::StatKind,
+    #[serde(default = "d_one_f")]
+    pub stats_gain: f32,
+    #[serde(default)]
+    pub stats_invert: bool,
+    #[serde(default = "d_slit_mode")]
+    pub slit_mode: dither_core::dither::tape::SlitMode,
+    #[serde(default = "d_slit_depth")]
+    pub slit_depth: u32,
+    #[serde(default = "d_slit_block")]
+    pub slit_block: u32,
+    #[serde(default = "d_true")]
+    pub slit_smooth: bool,
+    #[serde(default = "d_vhs_bleed")]
+    pub vhs_bleed: f32,
+    #[serde(default = "d_vhs_mid")]
+    pub vhs_tracking: f32,
+    #[serde(default = "d_vhs_mid")]
+    pub vhs_noise: f32,
+    #[serde(default = "d_half")]
+    pub vhs_wobble: f32,
+    #[serde(default = "d_vhs_mid")]
+    pub vhs_fade: f32,
+    #[serde(default = "d_one")]
+    pub vhs_seed: u32,
+    #[serde(default)]
+    pub pattern_equalize: bool,
+    /// Group node: the collapsed sub-graph, name and knob values.
+    #[serde(default)]
+    pub group_project: Option<Box<ProjectFile>>,
+    #[serde(default)]
+    pub group_name: String,
+    #[serde(default = "d_knobs")]
+    pub group_knobs: [f32; 4],
+    #[serde(default)]
+    pub knob_index: u8,
+    #[serde(default = "d_half")]
+    pub knob_value: f32,
+    /// Parameter drivers ("animate any setting").
+    #[serde(default)]
+    pub drivers: Vec<ParamDriver>,
+    #[serde(default)]
+    pub picker_source_b: bool,
+    #[serde(default)]
+    pub picker_relative: bool,
+    #[serde(default)]
+    pub picker_frame: i32,
+    #[serde(default)]
+    pub video_trim_start: f32,
+    #[serde(default)]
+    pub video_trim_end: f32,
+    #[serde(default = "d_mask_shape")]
+    pub mask_shape: dither_core::dither::crossmod::MaskShape,
+    #[serde(default = "d_half")]
+    pub mask_cx: f32,
+    #[serde(default = "d_half")]
+    pub mask_cy: f32,
+    #[serde(default = "d_mask_size")]
+    pub mask_w: f32,
+    #[serde(default = "d_mask_size")]
+    pub mask_h: f32,
+    #[serde(default)]
+    pub mask_angle: f32,
+    #[serde(default = "d_mask_feather")]
+    pub mask_feather: f32,
+    #[serde(default)]
+    pub shape_invert: bool,
+    #[serde(default)]
+    pub paint_strokes: Vec<[f32; 4]>,
+    #[serde(default = "d_mask_feather")]
+    pub paint_soft: f32,
+    #[serde(default = "d_brush")]
+    pub paint_brush: f32,
+    #[serde(default)]
+    pub paint_invert: bool,
+    #[serde(default = "d_script_r")]
+    pub script_r: String,
+    #[serde(default = "d_script_g")]
+    pub script_g: String,
+    #[serde(default = "d_script_b")]
+    pub script_b: String,
+    #[serde(default = "d_live_device")]
+    pub live_device: String,
+    #[serde(default = "d_live_w")]
+    pub live_w: u32,
+    #[serde(default = "d_live_h")]
+    pub live_h: u32,
+    #[serde(default = "d_live_fps")]
+    pub live_fps: u32,
+    #[serde(default)]
+    pub ctrl_key: String,
+    #[serde(default = "d_jitter_band")]
+    pub jitter_band: u32,
+    #[serde(default = "d_jitter_amount")]
+    pub jitter_amount: f32,
+    #[serde(default = "d_vhs_mid")]
+    pub jitter_flicker: f32,
+    #[serde(default = "d_one")]
+    pub jitter_hold: u32,
+    #[serde(default = "d_one")]
+    pub jitter_seed: u32,
+    #[serde(default)]
+    pub fx: [f32; 8],
+    #[serde(default)]
+    pub fx_text: String,
+    #[serde(default)]
+    pub pal_colors: Vec<[f32; 4]>,
+    #[serde(default)]
+    pub pal_locks: Vec<bool>,
+    #[serde(default = "d_pal_count")]
+    pub pal_count: u32,
+    #[serde(default = "d_pal_bits")]
+    pub pal_bits: u32,
+    #[serde(default)]
+    pub pal_live: bool,
+    #[serde(default)]
+    pub rand_locks: Vec<String>,
+    #[serde(default)]
+    pub collapsed: bool,
+    #[serde(default)]
+    pub temporal_pattern: u32,
+    #[serde(default = "d_noise_kind")]
+    pub noise_kind: dither_core::dither::effects::NoiseKind,
+    #[serde(default = "d_noise_scale")]
+    pub noise_scale: u32,
+    #[serde(default = "d_noise_octaves")]
+    pub noise_octaves: u32,
+    #[serde(default = "d_one")]
+    pub noise_gen_seed: u32,
+    #[serde(default = "d_one_f")]
+    pub noise_speed: f32,
+    #[serde(default = "d_ramp_stops")]
+    pub ramp_stops: Vec<(f32, [f32; 4])>,
+    #[serde(default)]
+    pub lut_path: Option<PathBuf>,
+    #[serde(default = "d_one_f")]
+    pub lut_mix: f32,
+    #[serde(default)]
+    pub audio_path: Option<PathBuf>,
+    #[serde(default = "d_audio_band")]
+    pub audio_band: dither_core::dither::audio::AudioBand,
+    #[serde(default = "d_one_f")]
+    pub audio_gain: f32,
+    #[serde(default = "d_audio_smooth")]
+    pub audio_smooth: f32,
+    #[serde(default)]
+    pub audio_floor: f32,
+    #[serde(default = "d_true")]
+    pub audio_for_export: bool,
 }
 
-#[derive(Serialize, Deserialize)]
+fn d_audio_band() -> dither_core::dither::audio::AudioBand {
+    dither_core::dither::audio::AudioBand::Level
+}
+fn d_audio_smooth() -> f32 {
+    0.2
+}
+
+fn d_noise_kind() -> dither_core::dither::effects::NoiseKind {
+    dither_core::dither::effects::NoiseKind::Perlin
+}
+fn d_noise_scale() -> u32 {
+    48
+}
+fn d_noise_octaves() -> u32 {
+    4
+}
+fn d_ramp_stops() -> Vec<(f32, [f32; 4])> {
+    vec![
+        (0.0, [0.0, 0.0, 0.0, 1.0]),
+        (0.55, [0.85, 0.15, 0.6, 1.0]),
+        (1.0, [0.6, 1.0, 1.0, 1.0]),
+    ]
+}
+
+fn d_tone_channel() -> dither_core::dither::effects::ToneChannel {
+    dither_core::dither::effects::ToneChannel::Rgb
+}
+fn d_halftone_shape() -> dither_core::dither::effects::HalftoneShape {
+    dither_core::dither::effects::HalftoneShape::Dot
+}
+fn d_half() -> f32 {
+    0.5
+}
+fn d_true() -> bool {
+    true
+}
+fn d_twirl_strength() -> f32 {
+    120.0
+}
+fn d_twirl_radius() -> f32 {
+    0.8
+}
+fn d_temporal_scale() -> u32 {
+    24
+}
+fn d_feedback_decay() -> f32 {
+    0.85
+}
+fn d_mosh_block() -> u32 {
+    16
+}
+fn d_mosh_search() -> u32 {
+    8
+}
+fn d_modmix_mode() -> dither_core::dither::crossmod::MixMode {
+    dither_core::dither::crossmod::MixMode::Normal
+}
+fn d_sig_op() -> dither_core::dither::crossmod::SignalOp {
+    dither_core::dither::crossmod::SignalOp::Ring
+}
+fn d_sig_freq() -> f32 {
+    4.0
+}
+fn d_xfer_mode() -> dither_core::dither::crossmod::TransferMode {
+    dither_core::dither::crossmod::TransferMode::ColorStats
+}
+/// One animated setting: `field` (a numeric setting name) sweeps from
+/// `min` to `max` as the modulation node with uid `source_uid` goes 0..1.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ParamDriver {
+    pub field: String,
+    pub source_uid: u64,
+    pub min: f32,
+    pub max: f32,
+    /// Keyframes (timeline position 0..1, value). When present they drive
+    /// the setting instead of `source_uid`.
+    #[serde(default)]
+    pub keys: Vec<(f32, f32)>,
+    /// Easing between keyframes: 0 linear, 1 ease in, 2 ease out,
+    /// 3 ease in-out, 4 hold (step).
+    #[serde(default)]
+    pub ease: u8,
+}
+
+fn d_mask_shape() -> dither_core::dither::crossmod::MaskShape {
+    dither_core::dither::crossmod::MaskShape::Ellipse
+}
+fn d_mask_size() -> f32 {
+    0.6
+}
+fn d_mask_feather() -> f32 {
+    0.1
+}
+fn d_brush() -> f32 {
+    0.04
+}
+fn d_script_r() -> String {
+    "r".to_owned()
+}
+fn d_script_g() -> String {
+    "g".to_owned()
+}
+fn d_script_b() -> String {
+    "b".to_owned()
+}
+fn d_live_device() -> String {
+    "0".to_owned()
+}
+fn d_live_w() -> u32 {
+    960
+}
+fn d_live_h() -> u32 {
+    540
+}
+fn d_live_fps() -> u32 {
+    30
+}
+fn d_jitter_band() -> u32 {
+    8
+}
+fn d_jitter_amount() -> f32 {
+    6.0
+}
+fn d_line_noise_length() -> f32 {
+    60.0
+}
+fn d_line_noise_speed() -> f32 {
+    6.0
+}
+fn d_line_noise_spike() -> f32 {
+    0.6
+}
+fn d_pal_count() -> u32 {
+    8
+}
+fn d_pal_bits() -> u32 {
+    8
+}
+fn d_knobs() -> [f32; 4] {
+    [0.5; 4]
+}
+fn d_xfer_radius() -> u32 {
+    4
+}
+fn d_lfo_shape() -> dither_core::dither::signals::LfoShape {
+    dither_core::dither::signals::LfoShape::Sine
+}
+fn d_beat_gap() -> f32 {
+    0.15
+}
+fn d_bpm() -> f32 {
+    120.0
+}
+fn d_beat_attack() -> f32 {
+    0.01
+}
+fn d_beat_decay() -> f32 {
+    0.25
+}
+fn d_stats_kind() -> dither_core::dither::signals::StatKind {
+    dither_core::dither::signals::StatKind::Brightness
+}
+fn d_slit_mode() -> dither_core::dither::tape::SlitMode {
+    dither_core::dither::tape::SlitMode::Down
+}
+fn d_slit_depth() -> u32 {
+    30
+}
+fn d_slit_block() -> u32 {
+    32
+}
+fn d_vhs_bleed() -> f32 {
+    4.0
+}
+fn d_vhs_mid() -> f32 {
+    0.3
+}
+fn d_feedback_mode() -> dither_core::dither::effects::FeedbackMode {
+    dither_core::dither::effects::FeedbackMode::Lighten
+}
+
+fn d_flow_length() -> f32 {
+    8.0
+}
+fn d_ascii_cell() -> u32 {
+    8
+}
+fn d_jpeg_quality() -> f32 {
+    0.3
+}
+fn d_two() -> u32 {
+    2
+}
+fn d_line_spacing() -> u32 {
+    10
+}
+fn d_line_amount() -> f32 {
+    40.0
+}
+
+fn default_curve_points() -> Vec<(f32, f32)> {
+    vec![(0.0, 0.0), (1.0, 1.0)]
+}
+fn d_contour_bands() -> u32 {
+    6
+}
+fn d_one() -> u32 {
+    1
+}
+fn d_six() -> u32 {
+    6
+}
+fn d_45() -> f32 {
+    45.0
+}
+fn d_two_f() -> f32 {
+    2.0
+}
+fn d_one_f() -> f32 {
+    1.0
+}
+fn d_bloom_threshold() -> f32 {
+    0.7
+}
+fn d_channel_kind() -> dither_core::dither::effects::ChannelKind {
+    dither_core::dither::effects::ChannelKind::Luma
+}
+fn d_join_mode() -> dither_core::dither::effects::JoinMode {
+    dither_core::dither::effects::JoinMode::Rgb
+}
+fn d_palette_preset() -> dither_core::dither::palette::PalettePreset {
+    dither_core::dither::palette::PalettePreset::GameBoy
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ProjectConnection {
     pub from_node: usize,
     pub from_port: String,

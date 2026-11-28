@@ -1,4 +1,5 @@
 use image::{DynamicImage, RgbaImage};
+use rayon::prelude::*;
 
 /// The universal image data type passed between pipeline stages (and,
 /// later, between node graph ports). Stored as interleaved 8-bit RGBA,
@@ -59,14 +60,16 @@ impl Buffer {
     /// weighting (see planning doc section 3) will replace this fixed
     /// conversion once the node graph exists.
     pub fn to_grayscale_f32(&self) -> Vec<f32> {
-        let mut out = Vec::with_capacity((self.width * self.height) as usize);
-        for chunk in self.pixels.chunks_exact(4) {
-            let r = chunk[0] as f32 / 255.0;
-            let g = chunk[1] as f32 / 255.0;
-            let b = chunk[2] as f32 / 255.0;
-            out.push(0.299 * r + 0.587 * g + 0.114 * b);
-        }
-        out
+        // Parallel over pixels (rayon); order is preserved by `collect`.
+        self.pixels
+            .par_chunks_exact(4)
+            .map(|chunk| {
+                let r = chunk[0] as f32 / 255.0;
+                let g = chunk[1] as f32 / 255.0;
+                let b = chunk[2] as f32 / 255.0;
+                0.299 * r + 0.587 * g + 0.114 * b
+            })
+            .collect()
     }
 
     /// Build an RGBA buffer from a single-channel grayscale signal in
@@ -83,14 +86,13 @@ impl Buffer {
     /// v1 dithering algorithms.
     pub fn from_bw_mask(width: u32, height: u32, mask: &[f32]) -> Self {
         let mut pixels = vec![0u8; (width * height * 4) as usize];
-        for (i, &v) in mask.iter().enumerate() {
+        pixels.par_chunks_exact_mut(4).zip(mask.par_iter()).for_each(|(px, &v)| {
             let byte = (v.clamp(0.0, 1.0) * 255.0).round() as u8;
-            let o = i * 4;
-            pixels[o] = byte;
-            pixels[o + 1] = byte;
-            pixels[o + 2] = byte;
-            pixels[o + 3] = 255;
-        }
+            px[0] = byte;
+            px[1] = byte;
+            px[2] = byte;
+            px[3] = 255;
+        });
         Self {
             width,
             height,

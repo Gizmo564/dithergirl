@@ -109,29 +109,32 @@ impl Graph {
     /// deals with; a reverse-dependency index would be the first thing
     /// to add if graphs get large enough for this to matter.
     pub fn mark_dirty(&mut self, id: NodeId) {
-        let mut stack = vec![id];
-        let mut seen = HashSet::new();
+        self.mark_dirty_many(&[id]);
+    }
 
-        while let Some(cur) = stack.pop() {
-            if !seen.insert(cur) {
-                continue;
-            }
-            if let Some(slot) = self.nodes.get_mut(cur) {
-                slot.dirty = true;
-                slot.cache = None;
-                slot.cache_secondary = None;
-            }
-            for (i, slot) in self.nodes.iter().enumerate() {
-                let depends_on_cur = slot
-                    .kind
-                    .input_refs()
-                    .into_iter()
-                    .flatten()
-                    .any(|r| r.node == cur);
-                if depends_on_cur {
-                    stack.push(i);
+    /// Mark several nodes (and everything downstream) dirty in one pass:
+    /// the reverse-dependency index is built once (O(edges)) and walked,
+    /// instead of rescanning the whole graph for every visited node.
+    pub fn mark_dirty_many(&mut self, ids: &[NodeId]) {
+        let mut dependents: Vec<Vec<NodeId>> = vec![Vec::new(); self.nodes.len()];
+        for (i, slot) in self.nodes.iter().enumerate() {
+            for r in slot.kind.input_refs().into_iter().flatten() {
+                if let Some(d) = dependents.get_mut(r.node) {
+                    d.push(i);
                 }
             }
+        }
+        let mut stack: Vec<NodeId> = ids.to_vec();
+        let mut seen = vec![false; self.nodes.len()];
+        while let Some(cur) = stack.pop() {
+            if cur >= seen.len() || std::mem::replace(&mut seen[cur], true) {
+                continue;
+            }
+            let slot = &mut self.nodes[cur];
+            slot.dirty = true;
+            slot.cache = None;
+            slot.cache_secondary = None;
+            stack.extend_from_slice(&dependents[cur]);
         }
     }
 
@@ -202,15 +205,27 @@ impl Graph {
 
         visiting.remove(&id);
 
-        let primary = self.nodes[id]
-            .kind
-            .compute(&resolved_inputs, gpu)
-            .map_err(|source| GraphError::Node { node: id, source })?;
-        let secondary = self.nodes[id]
-            .kind
-            .compute_secondary(&resolved_inputs, gpu)
-            .transpose()
-            .map_err(|source| GraphError::Node { node: id, source })?;
+        // A panic inside one node's code becomes an error on that node
+        // instead of taking the whole app down.
+        let kind = &self.nodes[id].kind;
+        let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let p = kind.compute(&resolved_inputs, gpu);
+            let s = kind.compute_secondary(&resolved_inputs, gpu).transpose();
+            (p, s)
+        }));
+        let (primary, secondary) = match run {
+            Ok(r) => r,
+            Err(e) => {
+                let msg = e
+                    .downcast_ref::<&str>()
+                    .map(|s| s.to_string())
+                    .or_else(|| e.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "unknown error".to_owned());
+                return Err(GraphError::Node { node: id, source: NodeError::Crashed(msg) });
+            }
+        };
+        let primary = primary.map_err(|source| GraphError::Node { node: id, source })?;
+        let secondary = secondary.map_err(|source| GraphError::Node { node: id, source })?;
 
         let slot = &mut self.nodes[id];
         slot.cache = Some(primary.clone());

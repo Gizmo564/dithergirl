@@ -1,3 +1,5 @@
+use rayon::prelude::*;
+
 /// Build a normalized Bayer threshold matrix of size `size x size`
 /// (`size` must be a power of two). Values are spaced evenly in
 /// `(0.0, 1.0)`. This is the "Pattern" data type from the planning
@@ -35,17 +37,16 @@ pub fn bayer_matrix(size: u32) -> Vec<Vec<f32>> {
 pub fn ordered_dither(gray: &[f32], width: u32, height: u32, matrix_size: u32) -> Vec<f32> {
     let matrix = bayer_matrix(matrix_size);
     let w = width as usize;
-    let h = height as usize;
-    let m = matrix_size as usize;
-    let mut mask = vec![0.0f32; w * h];
-
-    for y in 0..h {
-        for x in 0..w {
-            let idx = y * w + x;
-            let threshold = matrix[y % m][x % m];
-            mask[idx] = if gray[idx] < threshold { 0.0 } else { 1.0 };
-        }
+    let m = matrix_size.max(1) as usize;
+    let mut mask = vec![0.0f32; gray.len()];
+    if w == 0 {
+        return mask;
     }
-
+    mask.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
+        for (x, v) in row.iter_mut().enumerate() {
+            *v = if gray[y * w + x] < matrix[y % m][x % m] { 0.0 } else { 1.0 };
+        }
+    });
+    let _ = height;
     mask
 }

@@ -1,0 +1,95 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Dither — branding mockups</title>
+<style>
+body{margin:0;padding:24px;background:#111;font-family:-apple-system,Helvetica,Arial,sans-serif;color:#ddd}
+h1{font-weight:600;font-size:20px;margin:0 0 4px} p.sub{margin:0 0 24px;color:#888;font-size:13px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(520px,1fr));gap:28px}
+.card h2{font-size:15px;margin:0 0 6px} .card p{font-size:12px;color:#999;margin:0 0 10px;line-height:1.45}
+.app{border-radius:10px;overflow:hidden;height:300px;display:grid;grid-template-rows:34px 1fr 40px;grid-template-columns:120px 1fr 150px;box-shadow:0 8px 30px #0008}
+.top{grid-column:1/4;display:flex;align-items:center;gap:8px;padding:0 10px;font-size:11px}
+.logo{font-weight:700;letter-spacing:.08em;margin-right:10px}
+.btn{padding:3px 8px;border-radius:4px;font-size:10px}
+.lib{padding:8px;font-size:10px;line-height:1.9}
+.canvas{position:relative}
+.node{position:absolute;width:92px;border-radius:6px;font-size:9px;overflow:hidden}
+.node .t{padding:4px 6px;font-weight:600}.node .b{padding:5px 6px;height:34px}
+.wire{position:absolute;height:2px}
+.prev{padding:8px;display:flex;flex-direction:column;gap:6px}
+.img{flex:1;border-radius:4px;background-size:6px 6px}
+.tl{grid-column:1/4;display:flex;align-items:center;padding:0 10px;gap:6px}
+.tl .track{flex:1;height:16px;border-radius:3px;position:relative}
+.tl .ph{position:absolute;top:-3px;width:2px;height:22px}
+.sw{display:flex;gap:4px;margin-top:8px}.sw span{width:22px;height:22px;border-radius:4px}
+.type{font-size:11px;margin-top:6px;color:#aaa}
+</style></head><body>
+<h1>Dither: four ways to brand it</h1>
+<p class="sub">Same layout and capability in each (library, node canvas, preview, timeline). Only the visual identity changes.</p>
+<div class="grid">
+
+<div class="card"><h2>1 · "Graphite Pro": neutral studio</h2>
+<p>Dark graphite greys with one electric-blue accent, like Resolve / Nuke. Category colours appear only as a thin stripe on node headers, so the image stays the most colourful thing on screen. Type: Inter / SF Pro, 11–12 px, tabular numbers on sliders.</p>
+<div class="app" style="background:#1b1c1f;color:#cfd2d8">
+ <div class="top" style="background:#141518;border-bottom:1px solid #2a2c31"><span class="logo" style="color:#fff">DITHER</span><span class="btn" style="background:#2a2c31">Templates</span><span class="btn" style="background:#2a2c31">Simple</span><span class="btn" style="background:#3d7bff;color:#fff;margin-left:auto">Render</span></div>
+ <div class="lib" style="background:#17181b;color:#8b8f98">Sources<br>Dither<br>Colour<br>Glitch<br>Modulation</div>
+ <div class="canvas" style="background:#1e1f23">
+  <div class="node" style="left:20px;top:30px;background:#25272c"><div class="t" style="border-left:3px solid #2bb3a3">Video In</div><div class="b"></div></div>
+  <div class="wire" style="left:112px;top:52px;width:40px;background:#3d7bff"></div>
+  <div class="node" style="left:152px;top:30px;background:#25272c"><div class="t" style="border-left:3px solid #3d7bff">Line Contour</div><div class="b"></div></div>
+  <div class="node" style="left:152px;top:120px;background:#25272c"><div class="t" style="border-left:3px solid #c84a4a">Datamosh</div><div class="b"></div></div>
+ </div>
+ <div class="prev" style="background:#17181b"><div class="img" style="background-image:radial-gradient(#9cc4ff 1.2px,#0b0c0e 1.3px)"></div><span style="font-size:10px;color:#8b8f98">1920×1080 · GPU</span></div>
+ <div class="tl" style="background:#141518;border-top:1px solid #2a2c31"><span style="font-size:10px">▶</span><div class="track" style="background:#22242a"><div class="ph" style="left:40%;background:#3d7bff"></div></div></div>
+</div>
+<div class="sw"><span style="background:#141518"></span><span style="background:#1e1f23"></span><span style="background:#2a2c31"></span><span style="background:#3d7bff"></span><span style="background:#cfd2d8"></span></div>
+<div class="type">Inter 600 / 400 · accent #3D7BFF</div></div>
+
+<div class="card"><h2>2 · "Phosphor": retro-terminal brand</h2>
+<p>Leans into what the app makes: near-black, phosphor green text, scanline texture on panels, a pixel-font wordmark. Professional because it's consistent and restrained: one hue in many tints, monospace numbers, sharp 2 px corners.</p>
+<div class="app" style="background:#050a06;color:#7dffa0;font-family:Menlo,monospace">
+ <div class="top" style="background:#07110a;border-bottom:1px solid #134a22"><span class="logo" style="color:#3cff78">▚ DITHER/OS</span><span class="btn" style="border:1px solid #1f6b35">TEMPLATES</span><span class="btn" style="border:1px solid #1f6b35">SIMPLE</span><span class="btn" style="background:#3cff78;color:#041;margin-left:auto">RENDER</span></div>
+ <div class="lib" style="background:repeating-linear-gradient(#07110a 0 2px,#050c07 2px 4px);color:#4fbf6f">&gt; SOURCES<br>&gt; DITHER<br>&gt; COLOUR<br>&gt; GLITCH<br>&gt; MOD</div>
+ <div class="canvas" style="background:#040805">
+  <div class="node" style="left:20px;top:30px;border:1px solid #1f6b35;background:#06120a"><div class="t" style="background:#0d3a1a">VIDEO_IN</div><div class="b"></div></div>
+  <div class="wire" style="left:114px;top:52px;width:38px;background:#3cff78"></div>
+  <div class="node" style="left:152px;top:30px;border:1px solid #1f6b35;background:#06120a"><div class="t" style="background:#0d3a1a">LINE_CONTOUR</div><div class="b"></div></div>
+ </div>
+ <div class="prev" style="background:#07110a"><div class="img" style="background-image:radial-gradient(#3cff78 1.2px,#020502 1.3px)"></div><span style="font-size:10px">FRM 0412/1800</span></div>
+ <div class="tl" style="background:#07110a;border-top:1px solid #134a22"><span>▶</span><div class="track" style="background:#0a1d10"><div class="ph" style="left:55%;background:#3cff78"></div></div></div>
+</div>
+<div class="sw"><span style="background:#050a06"></span><span style="background:#0d3a1a"></span><span style="background:#1f6b35"></span><span style="background:#3cff78"></span><span style="background:#b8ffcb"></span></div>
+<div class="type">JetBrains Mono / pixel wordmark · accent #3CFF78</div></div>
+
+<div class="card"><h2>3 · "Print Shop": light, editorial</h2>
+<p>Warm paper-white UI with ink-black type and a risograph-pink accent, for poster, print and halftone work. Light themes read as "design tool" (Figma, Affinity). Node headers use muted riso inks: blue, pink, yellow, green.</p>
+<div class="app" style="background:#f4f1ea;color:#1a1a1a">
+ <div class="top" style="background:#fffdf8;border-bottom:1px solid #ddd6c8"><span class="logo" style="font-family:Georgia,serif;letter-spacing:.02em">Dither</span><span class="btn" style="border:1px solid #ccc">Templates</span><span class="btn" style="border:1px solid #ccc">Simple</span><span class="btn" style="background:#ff4f8b;color:#fff;margin-left:auto">Export</span></div>
+ <div class="lib" style="background:#efebe2;color:#6b6457">Sources<br>Dither<br>Colour<br>Palette<br>Print</div>
+ <div class="canvas" style="background:#f8f6f1;background-image:radial-gradient(#ddd6c8 1px,transparent 1px);background-size:14px 14px">
+  <div class="node" style="left:20px;top:30px;background:#fff;box-shadow:0 1px 3px #0002"><div class="t" style="background:#3a6fd8;color:#fff">Image In</div><div class="b"></div></div>
+  <div class="wire" style="left:112px;top:52px;width:40px;background:#1a1a1a"></div>
+  <div class="node" style="left:152px;top:30px;background:#fff;box-shadow:0 1px 3px #0002"><div class="t" style="background:#ff4f8b;color:#fff">CMYK Halftone</div><div class="b"></div></div>
+  <div class="node" style="left:152px;top:120px;background:#fff;box-shadow:0 1px 3px #0002"><div class="t" style="background:#ffd23f">Palette Editor</div><div class="b"></div></div>
+ </div>
+ <div class="prev" style="background:#efebe2"><div class="img" style="background-image:radial-gradient(#ff4f8b 1.6px,#fffdf8 1.7px)"></div><span style="font-size:10px;color:#6b6457">A3 · 300 dpi</span></div>
+ <div class="tl" style="background:#fffdf8;border-top:1px solid #ddd6c8"><span style="font-size:10px">▶</span><div class="track" style="background:#ebe6dc"><div class="ph" style="left:30%;background:#ff4f8b"></div></div></div>
+</div>
+<div class="sw"><span style="background:#fffdf8"></span><span style="background:#ddd6c8"></span><span style="background:#3a6fd8"></span><span style="background:#ff4f8b"></span><span style="background:#ffd23f"></span></div>
+<div class="type">Söhne / Georgia wordmark · accent #FF4F8B</div></div>
+
+<div class="card"><h2>4 · "Midnight Signal": broadcast / VJ</h2>
+<p>Deep navy with cyan and magenta signal colours, rounded glass panels and a large preview, for live and video work. The timeline and audio waveform sit up front; MIDI-mapped controls glow when active.</p>
+<div class="app" style="background:#0b0f1f;color:#c9d3ff">
+ <div class="top" style="background:#0e1430;border-bottom:1px solid #1e2a5c"><span class="logo" style="background:linear-gradient(90deg,#33e1ff,#ff4fd8);-webkit-background-clip:text;color:transparent">DITHER LIVE</span><span class="btn" style="background:#18214a">Scenes</span><span class="btn" style="background:#18214a">MIDI</span><span class="btn" style="background:#ff4fd8;color:#fff;margin-left:auto">● Rec</span></div>
+ <div class="lib" style="background:#0d1228;color:#7f8bc4">Sources<br>Glitch<br>Modulation<br>Live<br>Scenes</div>
+ <div class="canvas" style="background:#0a0e1d">
+  <div class="node" style="left:20px;top:30px;background:#141b3d;border:1px solid #33e1ff55"><div class="t" style="color:#33e1ff">Camera</div><div class="b"></div></div>
+  <div class="wire" style="left:112px;top:52px;width:40px;background:linear-gradient(90deg,#33e1ff,#ff4fd8)"></div>
+  <div class="node" style="left:152px;top:30px;background:#141b3d;border:1px solid #ff4fd855"><div class="t" style="color:#ff4fd8">Beat Pulse</div><div class="b"></div></div>
+ </div>
+ <div class="prev" style="background:#0d1228"><div class="img" style="background-image:radial-gradient(#33e1ff 1.2px,#05070f 1.3px)"></div><span style="font-size:10px;color:#7f8bc4">LIVE · 60 fps</span></div>
+ <div class="tl" style="background:#0e1430;border-top:1px solid #1e2a5c"><span>▶</span><div class="track" style="background:repeating-linear-gradient(90deg,#33e1ff33 0 2px,transparent 2px 5px)"><div class="ph" style="left:65%;background:#ff4fd8"></div></div></div>
+</div>
+<div class="sw"><span style="background:#0b0f1f"></span><span style="background:#18214a"></span><span style="background:#33e1ff"></span><span style="background:#ff4fd8"></span><span style="background:#c9d3ff"></span></div>
+<div class="type">Space Grotesk · accents #33E1FF / #FF4FD8</div></div>
+
+</div></body></html>

@@ -5,6 +5,7 @@
 //! from an already-existing `Buffer`, not dithering itself.
 
 use crate::buffer::Buffer;
+use rayon::prelude::*;
 
 /// Maps a grayscale/black-white mask through two colors: `shadow` at
 /// luminance `0.0`, `highlight` at luminance `1.0`, linearly
@@ -13,14 +14,13 @@ use crate::buffer::Buffer;
 /// through this node comes out tinted in any two colors instead.
 pub fn duotone(gray_mask: &[f32], width: u32, height: u32, shadow: [f32; 4], highlight: [f32; 4]) -> Buffer {
     let mut pixels = vec![0u8; (width * height * 4) as usize];
-    for (i, &v) in gray_mask.iter().enumerate() {
+    pixels.par_chunks_exact_mut(4).zip(gray_mask.par_iter()).for_each(|(px, &v)| {
         let t = v.clamp(0.0, 1.0);
-        let o = i * 4;
         for c in 0..4 {
             let mixed = shadow[c] * (1.0 - t) + highlight[c] * t;
-            pixels[o + c] = (mixed.clamp(0.0, 1.0) * 255.0).round() as u8;
+            px[c] = (mixed.clamp(0.0, 1.0) * 255.0).round() as u8;
         }
-    }
+    });
     Buffer { width, height, pixels }
 }
 
@@ -153,37 +153,35 @@ pub fn color_grid(
         }
     }
 
-    let mut out = Buffer::new(w, h);
-    for y in 0..h {
-        for x in 0..w {
-            let mix = match mod_mix {
-                Some((m, mw, mh)) => brightness_mix * grid_sample(m, mw, mh, x, y, w, h),
-                None => brightness_mix,
-            }
-            .clamp(0.0, 1.0);
-            let op = match mod_opacity {
-                Some((m, mw, mh)) => opacity * grid_sample(m, mw, mh, x, y, w, h),
-                None => opacity,
-            }
-            .clamp(0.0, 1.0);
-            let cx = (x / interval).min(cols - 1);
-            let cy = (y / interval).min(rows - 1);
-            let cell = cell_colors[(cy * cols + cx) as usize];
-            let l = gray[(y * w + x) as usize];
-            // At mix=1 this is exactly `l`; at mix=0 it's exactly 1.0
-            // (no darkening at all).
-            let brightness_factor = 1.0 - mix * (1.0 - l);
-            let idx = ((y * w + x) * 4) as usize;
-            for c in 0..3 {
-                let modulated = (cell[c] * brightness_factor).clamp(0.0, 1.0);
-                let src = buf.pixels[idx + c] as f32 / 255.0;
-                let blended = src * (1.0 - op) + modulated * op;
-                out.pixels[idx + c] = (blended.clamp(0.0, 1.0) * 255.0).round() as u8;
-            }
-            out.pixels[idx + 3] = buf.pixels[idx + 3];
+    crate::dither::filters::par_build_u8(w, h, |x, y| {
+        let mix = match mod_mix {
+            Some((m, mw, mh)) => brightness_mix * grid_sample(m, mw, mh, x, y, w, h),
+            None => brightness_mix,
         }
-    }
-    out
+        .clamp(0.0, 1.0);
+        let op = match mod_opacity {
+            Some((m, mw, mh)) => opacity * grid_sample(m, mw, mh, x, y, w, h),
+            None => opacity,
+        }
+        .clamp(0.0, 1.0);
+        let cx = (x / interval).min(cols - 1);
+        let cy = (y / interval).min(rows - 1);
+        let cell = cell_colors[(cy * cols + cx) as usize];
+        let l = gray[(y * w + x) as usize];
+        // At mix=1 this is exactly `l`; at mix=0 it's exactly 1.0
+        // (no darkening at all).
+        let brightness_factor = 1.0 - mix * (1.0 - l);
+        let idx = ((y * w + x) * 4) as usize;
+        let mut px = [0u8; 4];
+        for c in 0..3 {
+            let modulated = (cell[c] * brightness_factor).clamp(0.0, 1.0);
+            let src = buf.pixels[idx + c] as f32 / 255.0;
+            let blended = src * (1.0 - op) + modulated * op;
+            px[c] = (blended.clamp(0.0, 1.0) * 255.0).round() as u8;
+        }
+        px[3] = buf.pixels[idx + 3];
+        px
+    })
 }
 
 /// Nearest-sample a `mw x mh` modulation field at pixel `(x, y)` of a
@@ -210,26 +208,24 @@ fn grid_sample(map: &[f32], mw: u32, mh: u32, x: u32, y: u32, w: u32, h: u32) ->
 /// image, a differently-sized generator, ...).
 pub fn mask_blend(a: &Buffer, b: &Buffer, mask: &Buffer, invert: bool) -> Buffer {
     let (w, h) = (a.width, a.height);
-    let mut out = Buffer::new(w, h);
     if w == 0 || h == 0 {
-        return out;
+        return Buffer::new(w, h);
     }
     let mask_gray = mask.to_grayscale_f32();
     let (mw, mh) = (mask.width.max(1), mask.height.max(1));
-    for y in 0..h {
-        for x in 0..w {
-            let mx = (x * mw / w).min(mw - 1);
-            let my = (y * mh / h).min(mh - 1);
-            let mut m = mask_gray[(my * mw + mx) as usize];
-            if invert {
-                m = 1.0 - m;
-            }
-            let idx = ((y * w + x) * 4) as usize;
-            for c in 0..4 {
-                let blended = a.pixels[idx + c] as f32 * (1.0 - m) + b.pixels[idx + c] as f32 * m;
-                out.pixels[idx + c] = blended.round().clamp(0.0, 255.0) as u8;
-            }
+    crate::dither::filters::par_build_u8(w, h, |x, y| {
+        let mx = (x * mw / w).min(mw - 1);
+        let my = (y * mh / h).min(mh - 1);
+        let mut m = mask_gray[(my * mw + mx) as usize];
+        if invert {
+            m = 1.0 - m;
         }
-    }
-    out
+        let idx = ((y * w + x) * 4) as usize;
+        let mut px = [0u8; 4];
+        for c in 0..4 {
+            let blended = a.pixels[idx + c] as f32 * (1.0 - m) + b.pixels[idx + c] as f32 * m;
+            px[c] = blended.round().clamp(0.0, 255.0) as u8;
+        }
+        px
+    })
 }

@@ -1,0 +1,125 @@
+{
+  "name": "Masked effects (auto cut-out)",
+  "description": "Two looks split by a mask: a crisp Bayer dither inside the mask, a soft blurred halftone outside. The cut-out is automatic from the source picture; wire any mask into Mask Merge (Shape, Paint, Key, Mask Math...) for exact control.",
+  "tags": [
+    "mask",
+    "starter"
+  ],
+  "graph": {
+    "nodes": [
+      {
+        "id": 0,
+        "template": "ImageInput",
+        "x": 40,
+        "y": 200
+      },
+      {
+        "id": 1,
+        "template": "DitherLab",
+        "x": 320,
+        "y": 40,
+        "fx": [
+          8,
+          2,
+          1,
+          0,
+          1.1,
+          0,
+          0,
+          1
+        ]
+      },
+      {
+        "id": 2,
+        "template": "Blur",
+        "x": 320,
+        "y": 330,
+        "blur_radius": 6
+      },
+      {
+        "id": 3,
+        "template": "HalftoneLines",
+        "x": 560,
+        "y": 330,
+        "fx": [
+          6,
+          30,
+          0,
+          80,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      {
+        "id": 4,
+        "template": "MaskMerge",
+        "x": 820,
+        "y": 160,
+        "fx": [
+          4,
+          2,
+          0,
+          0,
+          0.35,
+          0.6,
+          0.8,
+          1
+        ]
+      },
+      {
+        "id": 5,
+        "template": "ImageOutput",
+        "x": 1080,
+        "y": 160
+      }
+    ],
+    "connections": [
+      {
+        "from_node": 0,
+        "from_port": "image",
+        "to_node": 1,
+        "to_port": "image"
+      },
+      {
+        "from_node": 0,
+        "from_port": "image",
+        "to_node": 2,
+        "to_port": "image"
+      },
+      {
+        "from_node": 2,
+        "from_port": "image",
+        "to_node": 3,
+        "to_port": "image"
+      },
+      {
+        "from_node": 1,
+        "from_port": "image",
+        "to_node": 4,
+        "to_port": "inside"
+      },
+      {
+        "from_node": 3,
+        "from_port": "image",
+        "to_node": 4,
+        "to_port": "outside"
+      },
+      {
+        "from_node": 0,
+        "from_port": "image",
+        "to_node": 4,
+        "to_port": "source"
+      },
+      {
+        "from_node": 4,
+        "from_port": "image",
+        "to_node": 5,
+        "to_port": "image"
+      }
+    ],
+    "active_output": 5,
+    "linear_dither": false
+  }
+}

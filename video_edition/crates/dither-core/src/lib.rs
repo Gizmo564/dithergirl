@@ -9,6 +9,7 @@ pub mod buffer;
 pub mod dither;
 pub mod presets;
 pub mod resize;
+pub mod svg;
 
 pub use buffer::Buffer;
 pub use dither::{apply_preset, Preset};

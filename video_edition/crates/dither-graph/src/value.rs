@@ -1,4 +1,11 @@
+use std::sync::Arc;
+
 use dither_core::Buffer;
+
+/// Images travel between nodes as shared, immutable buffers: caching a
+/// node's output and handing it to several consumers is a refcount bump
+/// instead of a full-frame copy (8 MB per copy at 1080p).
+pub type ImageRef = Arc<Buffer>;
 
 /// The data type that flows along a wire between two node ports. This
 /// is the concrete implementation of the "wire data types" from the
@@ -11,7 +18,7 @@ use dither_core::Buffer;
 /// them (Math, Color, Palette Selection).
 #[derive(Clone, Debug)]
 pub enum Value {
-    Image(Buffer),
+    Image(ImageRef),
     Scalar(f32),
     Color([f32; 4]),
     Palette(Vec<[f32; 4]>),
@@ -29,6 +36,11 @@ pub enum Value {
 }
 
 impl Value {
+    /// Wrap a freshly computed buffer.
+    pub fn img(b: Buffer) -> Self {
+        Value::Image(Arc::new(b))
+    }
+
     pub fn type_name(&self) -> &'static str {
         match self {
             Value::Image(_) => "Image",

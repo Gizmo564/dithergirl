@@ -1,0 +1,87 @@
+{
+  "name": "CGA",
+  "description": "Harsh 4-colour CGA palette with an 8x8 Bayer screen at half resolution.",
+  "tags": [
+    "pixel art",
+    "palette",
+    "retro"
+  ],
+  "graph": {
+    "nodes": [
+      {
+        "id": 0,
+        "template": "ImageInput",
+        "x": 40,
+        "y": 160
+      },
+      {
+        "id": 1,
+        "template": "Downscale",
+        "x": 290,
+        "y": 160,
+        "downscale_factor": 2
+      },
+      {
+        "id": 2,
+        "template": "PaletteDither",
+        "x": 540,
+        "y": 160,
+        "bayer_size": 8
+      },
+      {
+        "id": 3,
+        "template": "UpscaleNearest",
+        "x": 790,
+        "y": 160,
+        "upscale_factor": 2
+      },
+      {
+        "id": 4,
+        "template": "ImageOutput",
+        "x": 1040,
+        "y": 160
+      },
+      {
+        "id": 5,
+        "template": "BuiltinPalette",
+        "x": 540,
+        "y": 420,
+        "palette_preset": "Cga"
+      }
+    ],
+    "connections": [
+      {
+        "from_node": 0,
+        "from_port": "image",
+        "to_node": 1,
+        "to_port": "image"
+      },
+      {
+        "from_node": 1,
+        "from_port": "image",
+        "to_node": 2,
+        "to_port": "image"
+      },
+      {
+        "from_node": 2,
+        "from_port": "image",
+        "to_node": 3,
+        "to_port": "image"
+      },
+      {
+        "from_node": 3,
+        "from_port": "image",
+        "to_node": 4,
+        "to_port": "image"
+      },
+      {
+        "from_node": 5,
+        "from_port": "palette",
+        "to_node": 2,
+        "to_port": "palette"
+      }
+    ],
+    "active_output": 4,
+    "linear_dither": false
+  }
+}

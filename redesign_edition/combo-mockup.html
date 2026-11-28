@@ -1,0 +1,443 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Graphite Pro: combo mockup</title>
+<style>
+:root{
+ --accent:#3d7bff;
+ --bg0:#121316;--bg1:#17181b;--bg2:#1d1e22;--bg3:#25272c;--line:#2c2e34;--tx:#d4d7de;--tx2:#8b8f98;--tx3:#5d616a;
+ --c-src:#2bb3a3;--c-dith:#3d7bff;--c-col:#d39b2a;--c-glitch:#c84a4a;--c-mod:#a46bff;--c-pat:#4fbf6f;--c-sty:#e05fae;--c-out:#9aa0aa;
+ --w-img:#6fd3c6;--w-mod:#f0b54a;--w-pal:#e88ad0;--w-trig:#ff6b6b;
+ /* CC0 photo (WordPress Photo Directory, Nilesh Shiragave). Fallback gradient if offline. */
+ --photo:url("https://pd.w.org/2025/12/18569396863a21227.42548284-768x512.jpg"),
+   radial-gradient(circle at 42% 45%,#e8433a 0 16%,#f3c23b 17% 20%,#b8261f 21% 30%,transparent 31%),
+   radial-gradient(circle at 70% 60%,#c8302a 0 10%,transparent 11%),
+   linear-gradient(135deg,#29401f,#5d7a35 50%,#1e2b16);
+ --mono:"JetBrains Mono","SF Mono",Menlo,monospace;
+}
+*{box-sizing:border-box}
+body{margin:0;background:#0b0c0e;color:var(--tx);font:12px/1.4 Inter,-apple-system,"SF Pro Text",Helvetica,Arial,sans-serif}
+.page{padding:24px 28px 60px;max-width:1500px;margin:auto}
+h1{font-size:18px;font-weight:600;margin:0 0 4px}
+.sub{color:var(--tx2);margin:0 0 18px;max-width:900px}
+h2{font-size:14px;font-weight:600;margin:38px 0 6px}
+.note{color:var(--tx2);margin:0 0 12px;max-width:900px}
+.accent{color:var(--accent)}
+
+/* ---------- app frame ---------- */
+.app{border-radius:10px;overflow:hidden;box-shadow:0 20px 60px #000a;border:1px solid #000;
+ display:grid;grid-template-columns:236px 1fr 330px;grid-template-rows:38px 1fr 196px;height:860px;min-width:1320px;background:var(--bg2)}
+.page{overflow-x:auto}
+.top{grid-column:1/4;display:flex;align-items:center;background:var(--bg0);border-bottom:1px solid var(--line);padding:0 12px;gap:2px;position:relative}
+.wordmark{font-size:16px;font-weight:700;letter-spacing:-.02em;margin-right:16px;display:flex;align-items:baseline;outline:none}
+.wordmark .dot{width:6px;height:6px;border-radius:50%;background:var(--accent);display:inline-block;margin-left:2px;box-shadow:0 0 8px var(--accent)}
+.menu{position:relative}
+.menu>button{background:none;border:0;color:var(--tx);font:inherit;padding:5px 9px;border-radius:5px;cursor:default}
+.menu>button:hover,.menu.open>button{background:var(--bg3)}
+.dd{display:none;position:absolute;top:30px;left:0;min-width:250px;background:#202227;border:1px solid #33363d;border-radius:8px;padding:5px;box-shadow:0 12px 30px #000c;z-index:50}
+.menu.open .dd{display:block}
+.mi{display:flex;justify-content:space-between;align-items:center;padding:5px 10px;border-radius:5px;gap:20px;white-space:nowrap}
+.mi:hover{background:var(--accent);color:#fff}
+.mi:hover .k{color:#fffc}
+.mi .k{font-family:var(--mono);font-size:10.5px;color:var(--tx3)}
+.sep{height:1px;background:var(--line);margin:4px 6px}
+.mh{font-size:10px;text-transform:uppercase;letter-spacing:.08em;color:var(--tx3);padding:6px 10px 2px}
+.sub-arrow{color:var(--tx3)}
+.topr{margin-left:auto;display:flex;gap:8px;align-items:center}
+.cmdk{display:flex;align-items:center;gap:8px;background:var(--bg2);border:1px solid var(--line);border-radius:6px;padding:4px 10px;color:var(--tx3);width:230px;cursor:pointer}
+.cmdk kbd,.kbd{font-family:var(--mono);font-size:10px;border:1px solid #3a3d44;border-radius:3px;padding:0 4px;color:var(--tx2);margin-left:auto}
+.pill{font-family:var(--mono);font-size:10.5px;color:var(--tx2);padding:3px 8px;border-radius:4px;background:var(--bg2)}
+.pill b{color:var(--w-img);font-weight:500}
+.btn{border:0;border-radius:6px;padding:5px 12px;font:inherit;font-weight:600;color:#fff;background:var(--accent);box-shadow:0 0 0 1px #0004,0 0 14px color-mix(in srgb,var(--accent) 45%,transparent)}
+.accentbtn{width:22px;height:22px;border-radius:50%;border:2px solid var(--bg0);outline:1px solid #444;background:var(--accent);cursor:pointer}
+
+/* ---------- library E1+E2 ---------- */
+.lib{background:var(--bg1);border-right:1px solid var(--line);overflow:auto;padding:10px 8px}
+.search{display:flex;align-items:center;gap:6px;background:var(--bg2);border:1px solid var(--line);border-radius:6px;padding:6px 9px;color:var(--tx3);margin-bottom:10px}
+.cat{margin-bottom:4px}
+.cat>.ch{display:flex;align-items:center;gap:7px;padding:6px 6px;border-radius:5px;cursor:pointer;color:var(--tx2);font-weight:600;font-size:11px;letter-spacing:.02em}
+.cat>.ch:hover{background:var(--bg2)}
+.cat>.ch .sw{width:8px;height:8px;border-radius:2px}
+.cat>.ch .n{margin-left:auto;font-family:var(--mono);font-weight:400;color:var(--tx3);font-size:10px}
+.cat>.ch .chev{transition:transform .15s;color:var(--tx3);width:10px}
+.cat.closed .chev{transform:rotate(-90deg)}
+.cat.closed .items{display:none}
+.items{display:grid;grid-template-columns:1fr 1fr;gap:6px;padding:4px 2px 8px}
+.it{border-radius:6px;overflow:hidden;background:var(--bg2);border:1px solid transparent;cursor:grab}
+.it:hover{border-color:var(--accent)}
+.it .th{height:52px;background:var(--photo);background-size:cover;background-position:center;position:relative}
+.it .nm{padding:4px 6px;font-size:10.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.it .nm i{display:block;font-style:normal;color:var(--tx3);font-size:9.5px}
+
+/* effect looks (same photo, CSS approximations) */
+.fx-dither{filter:grayscale(1) contrast(4) brightness(1.05)}
+.fx-dither::after,.fx-halftone::after,.fx-scan::after,.fx-rd::after,.fx-ca::after,.fx-ascii::after,.fx-pixel::after{content:"";position:absolute;inset:0}
+.fx-dither::after{background:repeating-conic-gradient(#000 0 25%,transparent 0 50%) 0 0/3px 3px;mix-blend-mode:multiply;opacity:.55}
+.fx-halftone{filter:grayscale(1) contrast(1.6)}
+.fx-halftone::after{background:radial-gradient(circle,transparent 1.1px,#111 1.6px) 0 0/5px 5px;opacity:.9}
+.fx-scan{filter:hue-rotate(160deg) saturate(2.2) brightness(1.1)}
+.fx-scan::after{background:repeating-linear-gradient(0deg,#000 0 2px,transparent 2px 4px);opacity:.7}
+.fx-mosh{filter:saturate(2) contrast(1.3);background-size:220%!important;background-position:30% 40%!important}
+.fx-mosh::before{content:"";position:absolute;inset:0;background:inherit;filter:hue-rotate(90deg);clip-path:polygon(0 30%,100% 22%,100% 48%,0 56%);transform:translateX(8px)}
+.fx-pal{filter:sepia(1) saturate(4) hue-rotate(250deg) contrast(1.4)}
+.fx-rd{filter:grayscale(1) contrast(3) invert(1)}
+.fx-rd::after{background:repeating-radial-gradient(circle at 40% 45%,#000 0 2px,transparent 2px 5px);mix-blend-mode:multiply;opacity:.7}
+.fx-ca{filter:grayscale(1) contrast(8)}
+.fx-ca::after{background:linear-gradient(90deg,#0000 2px,#000a 2px) 0 0/4px 4px,linear-gradient(#0000 2px,#000a 2px) 0 0/4px 4px}
+.fx-glow{filter:saturate(1.6) brightness(1.25) contrast(1.2) blur(.6px)}
+.fx-ascii{filter:grayscale(1) brightness(.5)}
+.fx-ascii::after{background:repeating-linear-gradient(90deg,#0000 0 3px,#000 3px 5px),repeating-linear-gradient(#0000 0 4px,#000 4px 6px);opacity:.8}
+.fx-pixel{filter:contrast(1.4) saturate(1.4)}
+.fx-pixel::after{background:linear-gradient(90deg,#0003 1px,#0000 1px) 0 0/8px 8px,linear-gradient(#0003 1px,#0000 1px) 0 0/8px 8px;backdrop-filter:blur(3px)}
+.fx-gray{filter:grayscale(1) contrast(1.2)}
+.fx-thermal{filter:grayscale(1) contrast(1.4) sepia(1) hue-rotate(-50deg) saturate(6)}
+.fx-edge{filter:grayscale(1) invert(1) contrast(6) brightness(.8)}
+
+/* ---------- canvas ---------- */
+.canvas{position:relative;overflow:hidden;background:var(--bg2);background-image:radial-gradient(#2a2c32 1px,transparent 1px);background-size:22px 22px}
+.canvas svg{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+.wire{fill:none;stroke-width:2.2;stroke-linecap:round}
+.flow{stroke-dasharray:6 5;stroke-width:2.5;animation:flow .8s linear infinite}
+@keyframes flow{from{stroke-dashoffset:22}to{stroke-dashoffset:0}}
+.glow{filter:drop-shadow(0 0 3px var(--accent)) drop-shadow(0 0 8px color-mix(in srgb,var(--accent) 60%,transparent))}
+.node{position:absolute;width:212px;background:#24262b;border-radius:8px;box-shadow:0 4px 14px #0007,0 0 0 1px #00000060;overflow:visible}
+.node.sel{box-shadow:0 0 0 1.5px var(--accent),0 0 22px color-mix(in srgb,var(--accent) 35%,transparent),0 6px 18px #000a}
+.nh{display:flex;align-items:center;gap:7px;padding:7px 10px;border-radius:8px 8px 0 0;font-weight:600;font-size:11.5px;color:#fff;
+ background:color-mix(in srgb,var(--cc) 34%,#24262b);border-bottom:1px solid color-mix(in srgb,var(--cc) 50%,#000)}
+.nh .ic{width:8px;height:8px;border-radius:2px;background:var(--cc)}
+.nh .meta{margin-left:auto;font-family:var(--mono);font-weight:400;font-size:9.5px;color:#ffffffa0}
+.nthumb{height:82px;margin:8px 10px 2px;border-radius:5px;background:var(--photo);background-size:cover;background-position:center;position:relative;overflow:hidden}
+.nb{padding:6px 10px 10px}
+.row{display:flex;align-items:center;justify-content:space-between;height:26px;gap:8px}   /* G1 spacing */
+.row label{color:var(--tx2);font-size:11px}
+.val{font-family:var(--mono);font-size:11px;color:var(--tx);background:#1a1b1f;border:1px solid #2f3238;border-radius:4px;padding:2px 7px;min-width:64px;text-align:right;position:relative;overflow:hidden}
+.val .bar{position:absolute;left:0;top:0;bottom:0;background:color-mix(in srgb,var(--accent) 22%,transparent)}
+.val span{position:relative}
+.val.mod{border-color:var(--w-mod)}
+.val.sel{display:flex;justify-content:space-between;gap:6px;min-width:110px;text-align:left}
+.port{position:absolute;width:11px;height:11px;border-radius:50%;border:2px solid #24262b;box-shadow:0 0 0 1px #0008}
+.port.in{left:-6px}.port.out{right:-6px}
+.pl{position:absolute;font-size:9.5px;color:var(--tx3);font-family:var(--mono)}
+.pl.in{left:10px}.pl.out{right:10px}
+.minimap{position:absolute;right:12px;bottom:12px;width:150px;height:92px;background:#141518d0;border:1px solid var(--line);border-radius:6px}
+.minimap i{position:absolute;background:#3a3d45;border-radius:1px}
+.minimap .vp{position:absolute;left:8px;top:8px;width:118px;height:72px;border:1px solid var(--accent);border-radius:3px}
+.zoom{position:absolute;left:12px;bottom:12px;display:flex;gap:4px}
+.zoom span{font-family:var(--mono);font-size:10.5px;background:#141518d0;border:1px solid var(--line);border-radius:5px;padding:3px 8px;color:var(--tx2)}
+
+/* ---------- preview ---------- */
+.prev{background:var(--bg1);border-left:1px solid var(--line);display:flex;flex-direction:column}
+.ptabs{display:flex;gap:2px;padding:8px 10px 0;border-bottom:1px solid var(--line)}
+.ptabs span{padding:6px 10px;color:var(--tx2);border-bottom:2px solid transparent}
+.ptabs span.on{color:var(--tx);border-color:var(--accent)}
+.pimg{margin:12px;height:220px;border-radius:6px;position:relative;overflow:hidden;background:#000}
+.pimg>div{position:absolute;inset:0;background:var(--photo);background-size:cover;background-position:center}
+.pstat{display:flex;justify-content:space-between;padding:0 12px;font-family:var(--mono);font-size:10.5px;color:var(--tx3)}
+.insp{padding:10px 12px;border-top:1px solid var(--line);margin-top:12px;overflow:auto;flex:1}
+.insp h4{margin:0 0 6px;font-size:11px;color:var(--tx2);text-transform:uppercase;letter-spacing:.07em;font-weight:600}
+.insp .row{height:30px}
+.slider{flex:1;height:4px;border-radius:2px;background:#2b2e34;position:relative;margin:0 4px}
+.slider i{position:absolute;left:0;top:0;bottom:0;border-radius:2px;background:var(--accent)}
+.slider b{position:absolute;top:-4px;width:12px;height:12px;border-radius:50%;background:#fff;box-shadow:0 0 0 3px color-mix(in srgb,var(--accent) 40%,transparent)}
+
+/* ---------- timeline F2 ---------- */
+.tl{grid-column:1/4;background:var(--bg0);border-top:1px solid var(--line);display:grid;grid-template-columns:236px 1fr;grid-template-rows:32px 1fr}
+.tlbar{grid-column:1/3;display:flex;align-items:center;gap:10px;padding:0 12px;border-bottom:1px solid var(--line)}
+.tlbar .tc{font-family:var(--mono);font-size:12px;color:var(--tx)}
+.tlbar .tc em{color:var(--tx3);font-style:normal}
+.tlbtn{width:24px;height:22px;display:grid;place-items:center;border-radius:4px;background:var(--bg2);color:var(--tx2);font-size:10px}
+.tlbtn.on{background:var(--accent);color:#fff}
+.tracks-l{border-right:1px solid var(--line)}
+.tr-l{height:30px;display:flex;align-items:center;gap:7px;padding:0 12px;border-bottom:1px solid #1d1f23;font-size:11px;color:var(--tx2)}
+.tr-l .sw{width:6px;height:16px;border-radius:2px}
+.tr-l .v{margin-left:auto;font-family:var(--mono);font-size:10.5px;color:var(--tx)}
+.tr-l.grp{color:var(--tx);font-weight:600;background:var(--bg1)}
+.tracks-r{position:relative;overflow:hidden}
+.ruler{height:0}
+.tr-r{height:30px;border-bottom:1px solid #1d1f23;position:relative}
+.tr-r.grp{background:var(--bg1)}
+.tr-r svg{position:absolute;inset:0;width:100%;height:100%}
+.kf{position:absolute;top:50%;width:9px;height:9px;transform:translate(-50%,-50%) rotate(45deg);background:var(--tx);border:1px solid #000}
+.kf.s{background:var(--accent);box-shadow:0 0 8px var(--accent)}
+.clip{position:absolute;top:5px;bottom:5px;border-radius:4px;background:color-mix(in srgb,var(--c-src) 30%,#1b1d21);border:1px solid var(--c-src);font-size:10px;padding:2px 7px;color:#fff;overflow:hidden;white-space:nowrap}
+.wave{position:absolute;inset:4px 0;background:repeating-linear-gradient(90deg,#f0b54a66 0 1px,transparent 1px 3px);-webkit-mask:linear-gradient(#000,#000);mask-image:radial-gradient(ellipse at 20% 50%,#000 30%,transparent 31%),radial-gradient(ellipse at 45% 50%,#000 25%,transparent 26%)}
+.beat{position:absolute;top:4px;bottom:4px;width:2px;background:var(--w-trig);border-radius:1px;opacity:.8}
+.playhead{position:absolute;top:0;bottom:0;width:1.5px;background:var(--accent);box-shadow:0 0 8px var(--accent);left:38%}
+.playhead::before{content:"";position:absolute;top:-1px;left:-5px;border:6px solid transparent;border-top:8px solid var(--accent)}
+.tick{position:absolute;top:0;font-family:var(--mono);font-size:9px;color:var(--tx3)}
+
+/* ---------- palette ⌘K ---------- */
+.scrim{display:none;position:absolute;inset:0;background:#0007;z-index:80;align-items:flex-start;justify-content:center;padding-top:90px}
+.scrim.on{display:flex}
+.pal{width:600px;background:#1f2126;border:1px solid #363940;border-radius:12px;box-shadow:0 30px 80px #000d;overflow:hidden}
+.pal .q{display:flex;align-items:center;gap:10px;padding:14px 16px;border-bottom:1px solid var(--line);font-size:15px}
+.pal .q .caret{width:1.5px;height:18px;background:var(--accent);animation:blink 1s steps(1) infinite}
+@keyframes blink{50%{opacity:0}}
+.pal .chips{display:flex;gap:6px;padding:8px 16px;border-bottom:1px solid var(--line)}
+.chip{font-size:10.5px;padding:2px 8px;border-radius:10px;background:var(--bg3);color:var(--tx2)}
+.chip.on{background:color-mix(in srgb,var(--accent) 30%,transparent);color:#fff;outline:1px solid var(--accent)}
+.pal .grp{font-size:10px;text-transform:uppercase;letter-spacing:.08em;color:var(--tx3);padding:10px 16px 4px}
+.pr{display:flex;align-items:center;gap:10px;padding:6px 16px;margin:0 6px;border-radius:6px}
+.pr.on{background:color-mix(in srgb,var(--accent) 22%,transparent);outline:1px solid color-mix(in srgb,var(--accent) 60%,transparent)}
+.pr .pt{width:34px;height:24px;border-radius:4px;background:var(--photo);background-size:cover;position:relative;overflow:hidden;flex:none}
+.pr .ico{width:34px;height:24px;border-radius:4px;background:var(--bg3);display:grid;place-items:center;color:var(--tx2);font-family:var(--mono);font-size:11px;flex:none}
+.pr .d{color:var(--tx3);font-size:11px}
+.pr mark{background:none;color:var(--accent);font-weight:600}
+.pr .k{margin-left:auto;font-family:var(--mono);font-size:10.5px;color:var(--tx3)}
+.pal .foot{display:flex;gap:14px;padding:8px 16px;border-top:1px solid var(--line);color:var(--tx3);font-size:10.5px;margin-top:6px}
+
+/* ---------- accent menu ---------- */
+.accpop{position:absolute;right:12px;top:40px;width:270px;background:#202227;border:1px solid #33363d;border-radius:10px;padding:12px;box-shadow:0 14px 40px #000c;z-index:60;display:none}
+.accpop.on{display:block}
+.accgrid{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-top:8px}
+.acc{display:flex;flex-direction:column;align-items:center;gap:4px;font-size:9.5px;color:var(--tx2);cursor:pointer}
+.acc i{width:34px;height:34px;border-radius:50%;display:block;box-shadow:inset 0 0 0 2px #0004}
+.acc.on i{box-shadow:0 0 0 2px #202227,0 0 0 4px currentColor}
+.acc.on{color:#fff}
+.custom{display:flex;align-items:center;gap:8px;margin-top:12px;padding-top:10px;border-top:1px solid var(--line);color:var(--tx2)}
+.custom input{width:36px;height:22px;border:0;background:none;padding:0}
+
+/* ---------- breakdown sections ---------- */
+.strip{display:flex;gap:18px;flex-wrap:wrap;align-items:flex-start}
+.card{background:var(--bg1);border:1px solid var(--line);border-radius:10px;padding:14px}
+.menus-open{display:flex;gap:10px;flex-wrap:wrap}
+.menus-open .dd{display:block;position:static;min-width:230px}
+.menus-open .mt{font-weight:600;margin:0 0 6px 4px}
+.lbl{font-size:10px;text-transform:uppercase;letter-spacing:.08em;color:var(--tx3);margin-bottom:8px}
+.wm-row{display:flex;gap:28px;align-items:center;flex-wrap:wrap}
+.wm-row .wordmark{font-size:30px}
+.wm-row .wordmark .dot{width:10px;height:10px}
+.appicon{width:64px;height:64px;border-radius:15px;background:linear-gradient(160deg,#26282e,#121316);display:grid;place-items:center;box-shadow:0 0 0 1px #000,inset 0 1px 0 #ffffff14}
+.appicon b{width:28px;height:28px;border-radius:50%;background:radial-gradient(circle,var(--accent) 1.4px,transparent 1.8px) 0 0/5px 5px;-webkit-mask:radial-gradient(circle,#000 60%,transparent 62%);box-shadow:0 0 16px var(--accent)}
+</style></head><body>
+<div class="page">
+<h1>Graphite Pro: your combo</h1>
+<p class="sub">Tinted headers, C1 type-coloured wires, C4 perforated animated flow and a C2 glow on the selected path. D3 menu bar with ⌘K, an E1+E2 library, F2 per-setting timeline, G3 mono values with G1 spacing, and an H2 wordmark. <b>Click the wordmark to try names.</b> Open <b>File / Edit / Graph / View / Render / Help</b>, press <b>⌘K</b> (or click the search box), or click the <b>accent dot</b> at top right. Every thumbnail uses the same CC0 photo, styled per effect.</p>
+
+<div class="app" id="app" style="position:relative">
+ <!-- top bar -->
+ <div class="top">
+  <div class="wordmark" contenteditable="true" spellcheck="false" id="wm"><span id="wmtext">yourname</span><span class="dot"></span></div>
+  <div class="menu"><button>File</button><div class="dd">
+   <div class="mi">New project<span class="k">⌘N</span></div><div class="mi">Open…<span class="k">⌘O</span></div><div class="mi">Open recent <span class="sub-arrow">›</span></div>
+   <div class="sep"></div><div class="mi">Save<span class="k">⌘S</span></div><div class="mi">Save as…<span class="k">⇧⌘S</span></div><div class="mi">Save as template…<span class="k"></span></div>
+   <div class="sep"></div><div class="mi">Import image / video…<span class="k">⌘I</span></div><div class="mi">Import palette (.ase/.gpl)…</div>
+   <div class="sep"></div><div class="mi">Export frame…<span class="k">⌘E</span></div><div class="mi">Export plotter SVG…</div><div class="mi">Bake 3D LUT (.cube)…</div></div></div>
+  <div class="menu"><button>Edit</button><div class="dd">
+   <div class="mi">Undo<span class="k">⌘Z</span></div><div class="mi">Redo<span class="k">⇧⌘Z</span></div><div class="sep"></div>
+   <div class="mi">Copy nodes<span class="k">⌘C</span></div><div class="mi">Paste nodes<span class="k">⌘V</span></div><div class="mi">Duplicate<span class="k">⌘D</span></div><div class="mi">Delete<span class="k">⌫</span></div>
+   <div class="sep"></div><div class="mi">Select all<span class="k">⌘A</span></div><div class="mi">Settings…<span class="k">⌘,</span></div></div></div>
+  <div class="menu"><button>Graph</button><div class="dd">
+   <div class="mh">Nodes</div><div class="mi">Add node…<span class="k">Space</span></div><div class="mi">Group selection<span class="k">⌘G</span></div><div class="mi">Ungroup<span class="k">⇧⌘G</span></div><div class="mi">Collapse / expand<span class="k">C</span></div><div class="mi">Bypass node<span class="k">B</span></div>
+   <div class="sep"></div><div class="mh">Explore</div><div class="mi">Next algorithm<span class="k">→</span></div><div class="mi">Variations grid…<span class="k">⌘R</span></div><div class="mi">Randomise selected<span class="k">R</span></div>
+   <div class="sep"></div><div class="mi">Templates…<span class="k">⌘T</span></div></div></div>
+  <div class="menu"><button>View</button><div class="dd">
+   <div class="mi">Frame all<span class="k">F</span></div><div class="mi">Toggle library<span class="k">1</span></div><div class="mi">Toggle preview<span class="k">3</span></div><div class="mi">Node thumbnails<span class="k">✓</span></div><div class="mi">Minimap<span class="k">✓</span></div>
+   <div class="sep"></div><div class="mi">Simple mode<span class="k">⌘\</span></div><div class="mi">Pop-out preview<span class="k">⌘P</span></div><div class="mi">Performance mode<span class="k">⌃⌘F</span></div>
+   <div class="sep"></div><div class="mi">Theme <span class="sub-arrow">›</span></div><div class="mi">Accent colour <span class="sub-arrow">›</span></div></div></div>
+  <div class="menu"><button>Render</button><div class="dd">
+   <div class="mi">Render video…<span class="k">⌘↩</span></div><div class="mi">Render in background<span class="k">✓</span></div><div class="mi">Pre-render range<span class="k">⇧⌘↩</span></div>
+   <div class="sep"></div><div class="mi">Export image sequence…</div><div class="mi">Export sprite sheet…</div><div class="mi">Export GIF…</div>
+   <div class="sep"></div><div class="mi">GPU acceleration<span class="k">✓</span></div><div class="mi">Preview resolution <span class="sub-arrow">›</span></div></div></div>
+  <div class="menu"><button>Help</button><div class="dd">
+   <div class="mi">Search help…<span class="k">⇧⌘/</span></div><div class="mi">Keyboard shortcuts<span class="k">?</span></div><div class="mi">User guide<span class="k">F1</span></div><div class="mi">Node reference…</div><div class="mi">Explain selected node<span class="k">⇧F1</span></div>
+   <div class="sep"></div><div class="mi">Show welcome screen</div><div class="mi">Tips & example projects</div><div class="mi">What’s new</div>
+   <div class="sep"></div><div class="mi">System check (ffmpeg, GPU, camera)</div><div class="mi">Open settings folder</div><div class="mi">Copy diagnostics</div><div class="mi">Report an issue…</div>
+   <div class="sep"></div><div class="mi">About yourname</div></div></div>
+  <div class="topr">
+   <div class="cmdk" id="cmdkBtn">⌕ Search nodes, actions…<kbd>⌘K</kbd></div>
+   <span class="pill">1920×1080 · 24 fps · <b>GPU</b></span>
+   <button class="btn">Render</button>
+   <div class="accentbtn" id="accBtn" title="Accent colour"></div>
+  </div>
+  <div class="accpop" id="accPop">
+   <div style="font-weight:600">Accent colour</div>
+   <div style="color:var(--tx3);font-size:10.5px">Used for selection, sliders, the playhead and the selected wire glow.</div>
+   <div class="accgrid" id="accGrid"></div>
+   <div class="custom">Custom <input type="color" id="accCustom" value="#3d7bff"><span class="kbd" id="accHex" style="margin-left:auto">#3D7BFF</span></div>
+  </div>
+ </div>
+
+ <!-- library -->
+ <div class="lib" id="lib"></div>
+
+ <!-- canvas -->
+ <div class="canvas" id="cv">
+  <svg id="wires"></svg>
+  <div class="zoom"><span>−</span><span>86%</span><span>+</span><span>Fit</span></div>
+  <div class="minimap"><i style="left:14px;top:18px;width:18px;height:12px"></i><i style="left:44px;top:14px;width:18px;height:14px"></i><i style="left:44px;top:46px;width:18px;height:12px"></i><i style="left:76px;top:24px;width:18px;height:16px"></i><i style="left:106px;top:30px;width:18px;height:10px"></i><div class="vp"></div></div>
+ </div>
+
+ <!-- preview -->
+ <div class="prev">
+  <div class="ptabs"><span class="on">Output</span><span>Selected node</span><span>A / B</span></div>
+  <div class="pimg"><div class="fx-glow"></div><div class="fx-scan" style="mix-blend-mode:screen;opacity:.85"></div></div>
+  <div class="pstat"><span>frame 0412 / 1080</span><span>38 ms · 26 fps</span></div>
+  <div class="insp">
+   <h4>Particle Flow</h4>
+   <div class="row"><label>Count</label><div class="slider"><i style="width:62%"></i><b style="left:calc(62% - 6px)"></b></div><div class="val"><span>6 200</span></div></div>
+   <div class="row"><label>Speed</label><div class="slider"><i style="width:35%"></i><b style="left:calc(35% - 6px)"></b></div><div class="val mod"><span>1.40 ∿</span></div></div>
+   <div class="row"><label>Trail</label><div class="slider"><i style="width:80%"></i><b style="left:calc(80% - 6px)"></b></div><div class="val"><span>0.92</span></div></div>
+   <div class="row"><label>Follow</label><div class="val sel"><span>Contours</span><span>▾</span></div></div>
+   <div class="row"><label>Size</label><div class="slider"><i style="width:20%"></i><b style="left:calc(20% - 6px)"></b></div><div class="val"><span>2 px</span></div></div>
+   <div class="row"><label>Seed</label><div class="val"><span>0417</span></div></div>
+  </div>
+ </div>
+
+ <!-- timeline F2 -->
+ <div class="tl">
+  <div class="tlbar">
+   <span class="tlbtn">⏮</span><span class="tlbtn on">▶</span><span class="tlbtn">⏭</span><span class="tlbtn">⟲</span>
+   <span class="tc">00:00:17<em>:04</em></span><span style="color:var(--tx3);font-family:var(--mono);font-size:10.5px">/ 00:00:45:00</span>
+   <span style="margin-left:18px;color:var(--tx3)">Keyframe</span><span class="tlbtn">◆</span>
+   <span style="margin-left:auto;color:var(--tx3)">Snap to beats</span><span class="tlbtn on">♪</span>
+  </div>
+  <div class="tracks-l">
+   <div class="tr-l grp">▾ Video In<span class="v">clip.mov</span></div>
+   <div class="tr-l"><span class="sw" style="background:var(--w-mod)"></span>Audio · beats<span class="v">124 bpm</span></div>
+   <div class="tr-l grp">▾ Particle Flow</div>
+   <div class="tr-l"><span class="sw" style="background:var(--c-sty)"></span>Speed<span class="v">1.40</span></div>
+   <div class="tr-l"><span class="sw" style="background:var(--c-sty)"></span>Trail<span class="v">0.92</span></div>
+   <div class="tr-l"><span class="sw" style="background:var(--c-dith)"></span>Scanlines · Spacing<span class="v">22 px</span></div>
+  </div>
+  <div class="tracks-r" id="tracks">
+   <div class="tr-r grp"><div class="clip" style="left:1%;right:4%">clip.mov · 00:00 → 00:45</div></div>
+   <div class="tr-r"><div class="wave"></div><div id="beats"></div></div>
+   <div class="tr-r grp"></div>
+   <div class="tr-r"><svg viewBox="0 0 1000 30" preserveAspectRatio="none"><path d="M20 24 C120 24 160 6 260 6 S 420 20 520 14 S 760 4 900 10" stroke="var(--c-sty)" fill="none" stroke-width="1.5" vector-effect="non-scaling-stroke"/><path d="M20 24 C120 24 160 6 260 6 S 420 20 520 14 S 760 4 900 10 L900 30 L20 30Z" fill="var(--c-sty)" opacity=".12"/></svg>
+    <span class="kf" style="left:2%"></span><span class="kf s" style="left:26%"></span><span class="kf" style="left:52%"></span><span class="kf" style="left:90%"></span></div>
+   <div class="tr-r"><svg viewBox="0 0 1000 30" preserveAspectRatio="none"><path d="M20 8 L380 8 L380 22 L700 22 L700 12 L980 12" stroke="var(--c-sty)" fill="none" stroke-width="1.5" vector-effect="non-scaling-stroke"/></svg>
+    <span class="kf" style="left:2%"></span><span class="kf" style="left:38%"></span><span class="kf" style="left:70%"></span></div>
+   <div class="tr-r"><svg viewBox="0 0 1000 30" preserveAspectRatio="none"><path d="M20 20 L1000 20" stroke="var(--c-dith)" fill="none" stroke-width="1.5" stroke-dasharray="4 4" vector-effect="non-scaling-stroke"/></svg>
+    <span class="kf" style="left:2%"></span></div>
+   <div class="playhead"></div>
+  </div>
+ </div>
+
+ <!-- ⌘K palette -->
+ <div class="scrim" id="scrim"><div class="pal" id="palette"></div></div>
+</div>
+
+<h2>D3 in detail: menus (including Help) and the command palette</h2>
+<p class="note">Every command lives in one menu and shows its shortcut, so the menus teach the keyboard. ⌘K searches nodes, actions, templates, settings and recent projects together. Results rank by fuzzy match, then by how often you use them. ↩ adds the node at the cursor, or wires it after the selected node. ⇧↩ inserts it inline on the selected wire. ⌥↩ swaps the selected node for the result and keeps any settings that share a name.</p>
+<div class="card"><div class="menus-open" id="menusOpen"></div></div>
+<div class="strip" style="margin-top:16px">
+ <div class="card" style="flex:1;min-width:560px"><div class="lbl">⌘K · typing “dith”</div><div id="palStatic"></div></div>
+ <div class="card" style="width:330px">
+  <div class="lbl">Palette prefixes</div>
+  <div class="row"><label><span class="kbd" style="margin:0">&gt;</span>&nbsp; actions only</label><span class="val"><span>&gt;render</span></span></div>
+  <div class="row"><label><span class="kbd" style="margin:0">#</span>&nbsp; templates</label><span class="val"><span>#holo</span></span></div>
+  <div class="row"><label><span class="kbd" style="margin:0">@</span>&nbsp; jump to node in graph</label><span class="val"><span>@datamosh</span></span></div>
+  <div class="row"><label><span class="kbd" style="margin:0">=</span>&nbsp; set a value on selection</label><span class="val"><span>=spacing 22</span></span></div>
+  <div class="row"><label><span class="kbd" style="margin:0">?</span>&nbsp; shortcuts cheat sheet</label><span class="val"><span>?</span></span></div>
+ </div>
+</div>
+
+<h2>H2 wordmark: placeholder name</h2>
+<p class="note">A lowercase geometric wordmark with an accent dot that follows the chosen accent. Type a name into the wordmark at the top of the app to try it. The app icon is a dithered dot in the accent colour.</p>
+<div class="card wm-row">
+ <div class="wordmark"><span class="wmclone">yourname</span><span class="dot"></span></div>
+ <div class="wordmark" style="color:#111;background:#eee;padding:8px 14px;border-radius:8px"><span class="wmclone">yourname</span><span class="dot"></span></div>
+ <div class="appicon"><b></b></div>
+ <div style="color:var(--tx3);font-family:var(--mono);font-size:11px">Inter 700 · −2% tracking · dot = accent</div>
+</div>
+
+<p class="note" style="margin-top:30px;font-size:11px">Thumbnail photo: “Red flowers with yellow stamens” by Nilesh Shiragave, CC0, WordPress Photo Directory. It is loaded from the web; the in-app preview panel can’t load web images, so a painted stand-in appears there instead. Open the file in a browser to see the real photo.</p>
+</div>
+
+<script>
+const ACC=[["Electric blue","#3d7bff"],["Signal orange","#ff7a2f"],["Acid lime","#b6f23a"],["Ultraviolet","#8a5cff"],["Magenta","#ff3fa4"],["Cyan","#2fd6e8"],["Gold","#f2c14e"],["Mono white","#e8e8e8"]];
+const root=document.documentElement;
+function setAcc(h){root.style.setProperty('--accent',h);document.getElementById('accHex').textContent=h.toUpperCase();
+ document.querySelectorAll('.acc').forEach(a=>a.classList.toggle('on',a.dataset.h===h));drawWires();}
+const g=document.getElementById('accGrid');
+ACC.forEach(([n,h])=>{const d=document.createElement('div');d.className='acc'+(h=='#3d7bff'?' on':'');d.dataset.h=h;d.style.color=h;d.innerHTML=`<i style="background:${h}"></i>${n}`;d.onclick=()=>setAcc(h);g.appendChild(d)});
+document.getElementById('accCustom').oninput=e=>setAcc(e.target.value);
+document.getElementById('accBtn').onclick=e=>{e.stopPropagation();document.getElementById('accPop').classList.toggle('on')};
+document.getElementById('accPop').onclick=e=>e.stopPropagation();
+
+/* menus */
+document.querySelectorAll('.top .menu').forEach(m=>{
+ m.querySelector('button').onclick=e=>{e.stopPropagation();const o=m.classList.contains('open');document.querySelectorAll('.menu.open').forEach(x=>x.classList.remove('open'));if(!o)m.classList.add('open')};
+ m.onmouseenter=()=>{if(document.querySelector('.top .menu.open')){document.querySelectorAll('.menu.open').forEach(x=>x.classList.remove('open'));m.classList.add('open')}};
+});
+document.addEventListener('click',()=>{document.querySelectorAll('.menu.open').forEach(x=>x.classList.remove('open'));document.getElementById('accPop').classList.remove('on')});
+const mo=document.getElementById('menusOpen');
+document.querySelectorAll('.top .menu').forEach(m=>{const w=document.createElement('div');w.innerHTML=`<div class="mt">${m.querySelector('button').textContent}</div>`;const c=m.querySelector('.dd').cloneNode(true);w.appendChild(c);mo.appendChild(w)});
+
+/* wordmark */
+const wm=document.getElementById('wm');
+wm.addEventListener('input',()=>{const t=wm.innerText.replace(/\s+/g,'').toLowerCase()||'yourname';document.querySelectorAll('.wmclone').forEach(x=>x.textContent=t)});
+
+/* library */
+const LIB=[
+ ["Sources","--c-src",1,[["Video In","clip / webcam",""],["Image In","still","" ],["Frame Picker","one frame","fx-gray"]]],
+ ["Dither","--c-dith",1,[["Dither Lab","30 algorithms","fx-dither"],["Coherent Diffusion","frame memory","fx-dither"],["Halftone","CMYK / mono","fx-halftone"],["Scanlines","line contour","fx-scan"],["ASCII","glyph map","fx-ascii"]]],
+ ["Colour","--c-col",1,[["Palette Editor","swatches","fx-pal"],["Gradient Map","thermal","fx-thermal"],["Levels","curve","fx-gray"]]],
+ ["Glitch","--c-glitch",0,[["Datamosh","motion smear","fx-mosh"],["Pixel Sort","threshold","fx-pixel"]]],
+ ["Patterns","--c-pat",1,[["Reaction-Diffusion","Gray-Scott","fx-rd"],["Cellular Automata","Life / Seeds","fx-ca"]]],
+ ["Stylize","--c-sty",0,[["Particle Flow","contours","fx-glow"],["Scope Lines","audio","fx-scan"],["Edge Trace","outline","fx-edge"]]],
+ ["Modulation","--c-mod",0,[["LFO","sine / saw","fx-gray"],["Beat Pulse","audio","fx-gray"]]],
+];
+const lib=document.getElementById('lib');
+lib.innerHTML='<div class="search">⌕ Filter library<span class="kbd">/</span></div>'+LIB.map(([c,v,open,items])=>`<div class="cat${open?'':' closed'}"><div class="ch"><span class="chev">▾</span><span class="sw" style="background:var(${v})"></span>${c}<span class="n">${items.length}</span></div><div class="items">${items.map(([n,d,f])=>`<div class="it"><div class="th ${f}"></div><div class="nm">${n}<i>${d}</i></div></div>`).join('')}</div></div>`).join('');
+lib.querySelectorAll('.ch').forEach(h=>h.onclick=()=>h.parentElement.classList.toggle('closed'));
+
+/* nodes */
+const cv=document.getElementById('cv');
+const NODES=[
+ {id:'vin',t:'Video In',c:'--c-src',x:28,y:40,meta:'1080p',fx:'',rows:[['File','clip.mov','s'],['Start','00:02.00'],['End','00:47.00']],ins:[],outs:[['image','w-img',0.5]]},
+ {id:'aud',t:'Beat Pulse',c:'--c-mod',x:28,y:330,meta:'124 bpm',fx:null,rows:[['Sensitivity','1.50',.5],['Decay','0.35',.35],['Band','Low','s']],ins:[],outs:[['mod','w-mod',0.5]]},
+ {id:'scan',t:'Scanlines',c:'--c-dith',x:300,y:30,meta:'GPU',fx:'fx-scan',rows:[['Spacing','22 px',.44],['Thickness','6 px',.3],['Deform','0.80',.8]],ins:[['image','w-img'],['palette','w-pal']],outs:[['image','w-img',0.5]]},
+ {id:'pf',t:'Particle Flow',c:'--c-sty',x:300,y:330,meta:'state',fx:'fx-glow',sel:1,rows:[['Count','6 200',.62],['Speed','1.40 ∿',.35,'m'],['Follow','Contours','s']],ins:[['image','w-img'],['speed','w-mod']],outs:[['image','w-img',0.5]]},
+ {id:'pal',t:'Palette Editor',c:'--c-col',x:300,y:620,meta:'5 col',fx:null,rows:[['Preset','Riso','s']],ins:[],outs:[['palette','w-pal',0.5]],sw:1},
+ {id:'mix',t:'Blend',c:'--c-out',x:580,y:180,meta:'',fx:'fx-glow',rows:[['Mode','Screen','s'],['Amount','0.85',.85]],ins:[['a','w-img'],['b','w-img']],outs:[['image','w-img',0.5]]},
+ {id:'out',t:'Output',c:'--c-out',x:850,y:200,meta:'',fx:'fx-glow',rows:[['Format','ProRes 422','s']],ins:[['image','w-img']],outs:[]},
+];
+const portPos={};
+NODES.forEach(n=>{
+ const d=document.createElement('div');d.className='node'+(n.sel?' sel':'');d.style.cssText=`left:${n.x}px;top:${n.y}px;--cc:var(${n.c})`;
+ let h=`<div class="nh"><span class="ic"></span>${n.t}<span class="meta">${n.meta}</span></div>`;
+ if(n.fx!==null)h+=`<div class="nthumb ${n.fx}"></div>`;
+ if(n.sw)h+=`<div style="display:flex;gap:4px;margin:8px 10px 0">${['#1a1a1a','#3a6fd8','#ff4f8b','#ffd23f','#f4f1ea'].map(c=>`<span style="flex:1;height:18px;border-radius:3px;background:${c}"></span>`).join('')}</div>`;
+ h+='<div class="nb">'+n.rows.map(r=>{
+  if(r[2]==='s')return `<div class="row"><label>${r[0]}</label><div class="val sel"><span>${r[1]}</span><span>▾</span></div></div>`;
+  return `<div class="row"><label>${r[0]}</label><div class="val${r[3]?' mod':''}">${r[2]!=null?`<i class="bar" style="width:${r[2]*100}%"></i>`:''}<span>${r[1]}</span></div></div>`}).join('')+'</div>';
+ d.innerHTML=h;cv.appendChild(d);
+ const H=d.offsetHeight;
+ n.ins.forEach(([l,c],i)=>{const y=40+i*22;const p=document.createElement('span');p.className='port in';p.style.cssText=`top:${y-5}px;background:var(--${c})`;d.appendChild(p);
+  const t=document.createElement('span');t.className='pl in';t.style.top=(y-26)+'px';t.style.left='12px';portPos[n.id+':in'+i]=[n.x,n.y+y,c]});
+ n.outs.forEach(([l,c],i)=>{const y=40;const p=document.createElement('span');p.className='port out';p.style.cssText=`top:${y-5}px;background:var(--${c})`;d.appendChild(p);portPos[n.id+':out'+i]=[n.x+212,n.y+y,c]});
+});
+const LINKS=[['vin:out0','scan:in0'],['vin:out0','pf:in0',1],['aud:out0','pf:in1',1],['pal:out0','scan:in1'],['scan:out0','mix:in0'],['pf:out0','mix:in1',1],['mix:out0','out:in0',1]];
+function drawWires(){
+ const s=document.getElementById('wires');let h='';
+ LINKS.forEach(([a,b,sel])=>{const [x1,y1,c]=portPos[a],[x2,y2]=portPos[b];const dx=Math.max(60,(x2-x1)*.5);
+  const d=`M${x1} ${y1} C${x1+dx} ${y1} ${x2-dx} ${y2} ${x2} ${y2}`;
+  h+=`<g class="${sel?'glow':''}"><path class="wire${sel?' flow':''}" d="${d}" stroke="var(--${c})" opacity="${sel?1:.75}"/></g>`});
+ s.innerHTML=h;
+}
+drawWires();
+
+/* beats */
+const bt=document.getElementById('beats');for(let i=0;i<24;i++){const b=document.createElement('span');b.className='beat';b.style.left=(2+i*4.05)+'%';b.style.opacity=i%4?'.45':'.95';bt.appendChild(b)}
+
+/* palette */
+const PAL=`<div class="q">⌕ <span>dith</span><span class="caret"></span><span class="kbd">esc</span></div>
+<div class="chips"><span class="chip on">All</span><span class="chip">Nodes</span><span class="chip">Actions</span><span class="chip">Templates</span><span class="chip">Settings</span><span class="chip">Recent</span></div>
+<div class="grp">Nodes</div>
+<div class="pr on"><span class="pt fx-dither"></span><div><mark>Dith</mark>er Lab<div class="d">Dither · 30 algorithms: Floyd–Steinberg, Atkinson, Bayer, blue noise…</div></div><span class="k">↩ add · ⇧↩ insert</span></div>
+<div class="pr"><span class="pt fx-dither"></span><div>Coherent <mark>Di</mark>ffusion<div class="d">Dither · error diffusion with frame memory</div></div><span class="k">⌥↩ replace</span></div>
+<div class="pr"><span class="pt fx-halftone"></span><div>Halftone<div class="d">Dither · CMYK and mono dot screens</div></div></div>
+<div class="grp">Templates</div>
+<div class="pr"><span class="pt fx-scan"></span><div><mark>Dith</mark>er · Hologram<div class="d">Scanlines + Deform + Bloom · 9 nodes</div></div><span class="k">#</span></div>
+<div class="grp">Actions & settings</div>
+<div class="pr"><span class="ico">→</span><div>Next <mark>dith</mark>er algorithm<div class="d">Cycle the selected Dither Lab node</div></div><span class="k">→</span></div>
+<div class="pr"><span class="ico">⚙</span><div><mark>Dith</mark>er preview resolution<div class="d">Settings › Preview · Auto</div></div><span class="k">⌘,</span></div>
+<div class="foot"><span>↑↓ move</span><span>↩ add</span><span>⇧↩ insert on wire</span><span>⌥↩ replace</span><span style="margin-left:auto">&gt; actions · # templates · @ graph · = set value</span></div>`;
+document.getElementById('palette').innerHTML=PAL;
+document.getElementById('palStatic').innerHTML='<div class="pal" style="width:auto;box-shadow:none">'+PAL+'</div>';
+const scrim=document.getElementById('scrim');
+document.getElementById('cmdkBtn').onclick=e=>{e.stopPropagation();scrim.classList.add('on')};
+scrim.onclick=e=>{if(e.target===scrim)scrim.classList.remove('on')};
+document.addEventListener('keydown',e=>{if((e.metaKey||e.ctrlKey)&&e.key.toLowerCase()==='k'){e.preventDefault();scrim.classList.toggle('on')}if(e.key==='Escape')scrim.classList.remove('on')});
+</script>
+</body></html>

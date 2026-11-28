@@ -1,0 +1,47 @@
+{
+  "name": "4-level gray Floyd-Steinberg",
+  "description": "Smooth 4-tone grayscale diffusion, like an early LCD.",
+  "tags": [
+    "gray"
+  ],
+  "graph": {
+    "nodes": [
+      {
+        "id": 0,
+        "template": "ImageInput",
+        "x": 40,
+        "y": 160
+      },
+      {
+        "id": 1,
+        "template": "Quantize",
+        "x": 290,
+        "y": 160,
+        "quantize_levels": 4,
+        "kernel_choice": "FloydSteinberg"
+      },
+      {
+        "id": 2,
+        "template": "ImageOutput",
+        "x": 540,
+        "y": 160
+      }
+    ],
+    "connections": [
+      {
+        "from_node": 0,
+        "from_port": "image",
+        "to_node": 1,
+        "to_port": "image"
+      },
+      {
+        "from_node": 1,
+        "from_port": "image",
+        "to_node": 2,
+        "to_port": "image"
+      }
+    ],
+    "active_output": 2,
+    "linear_dither": false
+  }
+}
