@@ -1146,10 +1146,11 @@ function pickAsset(assets, plat) {
 function showDownloads(rel) {
   const me = myPlatform(), assets = (rel && rel.assets) || [];
   const links = PLATFORMS.map((p) => { const a = pickAsset(assets, p); return { p, url: a ? a.browser_download_url : RELEASES, exact: !!a }; });
-  $('#dlMenu').innerHTML = links.map((l) => `<a class="mi" href="${l.url}" target="_blank" rel="noopener">${l.p.name}${l.exact ? '' : '<span class="k">releases page</span>'}</a>`).join('')
+  $('#dlMenu').innerHTML = links.map((l) => `<a class="mi" href="${l.url}" target="_blank" rel="noopener">${l.p.name}${l.exact ? '' : '<span class="k">not released yet</span>'}</a>`).join('')
     + `<div class="sep"></div><a class="mi" href="${RELEASES}" target="_blank" rel="noopener">All downloads${rel && rel.tag_name ? `<span class="k">${rel.tag_name}</span>` : ''}</a>`;
   const mine = links.find((l) => l.p.id === me);
-  if (mine) { $('#dlBtn').href = mine.url; $('#dlBtn').firstChild.textContent = 'Download for ' + mine.p.name + ' '; $('#dlSub').textContent = rel && rel.tag_name ? rel.tag_name : ''; }
+  if (mine && !mine.exact && assets.length) { $('#dlBtn').firstChild.textContent = 'Download dithergirl '; $('#dlSub').textContent = 'no ' + mine.p.name + ' build yet'; }
+  else if (mine) { $('#dlBtn').href = mine.url; $('#dlBtn').firstChild.textContent = 'Download for ' + mine.p.name + ' '; $('#dlSub').textContent = rel && rel.tag_name ? rel.tag_name : ''; }
   else if (me === 'mobile') { $('#dlBtn').firstChild.textContent = 'Desktop app '; $('#dlSub').textContent = 'for Windows, macOS, Linux'; }
 }
 function detectDownload() {
