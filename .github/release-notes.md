@@ -10,7 +10,7 @@
 - **Video**: load clips, scrub, pre-render for smooth playback and render in the background while you keep working.
 - **Export**: PNG, JPEG, SVG, plotter/laser SVG, 3D LUT (.cube), animated GIF, image sequences, MP4 and ProRes 4444 with alpha.
 - **Fast**: optional GPU acceleration, with an automatic CPU fallback.
-- **Try it first**: a lightweight [web demo](https://gizmo564.github.io/dithergirl/web_demo/) runs right in your browser.
+- **Try it first**: a lightweight [web demo](https://dithergirl.0801564.xyz) runs right in your browser.
 
 ### Downloads
 
