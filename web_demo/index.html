@@ -26,6 +26,10 @@ html,body{margin:0;height:100%;background:var(--bg2);color:var(--tx);font:12px/1
 .search kbd{font-family:var(--mono);font-size:10px;border:1px solid #3a3d44;border-radius:3px;padding:0 4px;margin-left:auto}
 .pill{font-family:var(--mono);font-size:10.5px;color:var(--tx2);padding:3px 8px;border-radius:4px;background:var(--bg2)}
 .btn{border:0;border-radius:6px;padding:5px 12px;font:inherit;font-weight:600;color:#fff;background:var(--accent);cursor:pointer}
+.dlbtn{display:flex;align-items:center;gap:7px;background:var(--accent);color:#fff;font-weight:700;font-size:13px;padding:7px 16px;border-radius:7px 0 0 7px;text-decoration:none;white-space:nowrap}
+.dlbtn:hover{filter:brightness(1.12)}.dlbtn small{font-weight:500;opacity:.8;font-size:10.5px}
+.dlmore>button{background:var(--accent)!important;color:#fff!important;border-radius:0 7px 7px 0!important;padding:7px 9px!important;margin-left:-8px;border-left:1px solid #fff4!important}
+.dlmore{margin-left:-8px}.topr .dd{left:auto;right:0}.dd a.mi{color:inherit;text-decoration:none}
 .accents{display:flex;gap:4px}.accents i{width:14px;height:14px;border-radius:50%;cursor:pointer;outline-offset:2px}
 .accents i.on{outline:2px solid #fff}
 /* library */
@@ -87,6 +91,7 @@ html,body{margin:0;height:100%;background:var(--bg2);color:var(--tx);font:12px/1
 .pfoot{padding:8px 14px;border-top:1px solid var(--line);color:var(--tx3);font-size:10.5px}
 @media (max-width:1150px){#app{grid-template-columns:220px 1fr 300px}}
 @media (max-width:800px){#app{grid-template-columns:1fr}#lib,#side{display:none}#top,#status{grid-column:1}.search,.accents,.pill{display:none}}
+@media (max-width:1000px){.dlbtn small{display:none}}
 #drop{display:none;position:fixed;inset:0;background:color-mix(in srgb,var(--accent) 25%,#000a);z-index:90;align-items:center;justify-content:center;font-size:20px;font-weight:600;color:#fff}
 </style></head><body>
 <div id="app">
@@ -96,7 +101,11 @@ html,body{margin:0;height:100%;background:var(--bg2);color:var(--tx);font:12px/1
    <div class="mi" data-a="open">Open image...<span class="k">Ctrl+O</span></div>
    <div class="mi" data-a="sample">Use sample picture</div>
    <div class="sep"></div>
-   <div class="mi" data-a="export">Export PNG (full size)<span class="k">Ctrl+E</span></div></div></div>
+   <div class="mi" data-a="export">Export PNG (full size)<span class="k">Ctrl+E</span></div>
+   <div class="sep"></div>
+   <div class="mi" data-a="saveproj">Save project file...</div>
+   <div class="mi" data-a="openproj">Open project file...</div>
+   <div class="mi" data-a="reset">Start over (forget saved work)</div></div></div>
   <div class="menu"><button>Edit</button><div class="dd">
    <div class="mi" data-a="del">Delete selected<span class="k">Del</span></div>
    <div class="mi" data-a="dup">Duplicate selected<span class="k">Ctrl+D</span></div>
@@ -110,6 +119,8 @@ html,body{margin:0;height:100%;background:var(--bg2);color:var(--tx);font:12px/1
    <div class="mi" data-a="help">How to use</div>
    <div class="mi" data-a="about">About this demo</div></div></div>
   <div class="topr">
+   <a class="dlbtn" id="dlBtn" href="https://github.com/Gizmo564/dithergirl/releases/latest" target="_blank" rel="noopener">Download dithergirl <small id="dlSub"></small></a>
+   <div class="menu dlmore"><button title="Other platforms">&#9662;</button><div class="dd" id="dlMenu"></div></div>
    <div class="search" id="searchBtn">Search nodes...<kbd>Ctrl K</kbd></div>
    <span class="pill" id="pill">-</span>
    <button class="btn" id="exportBtn">Export</button>
@@ -132,6 +143,7 @@ html,body{margin:0;height:100%;background:var(--bg2);color:var(--tx);font:12px/1
 <div id="scrim"><div id="pal"><input id="palIn" placeholder="Add a node... (Enter adds it after the selected node)"><div id="palList"></div><div class="pfoot">Up/Down move · Enter add · Esc close</div></div></div>
 <div id="drop">Drop an image to use it</div>
 <input type="file" id="file" accept="image/*" hidden>
+<input type="file" id="projFile" accept=".json,application/json" hidden>
 <script>
 // ==== ENGINE ====
 // Images are {w, h, d} with d = Uint8ClampedArray RGBA. Masks are the same
@@ -573,6 +585,7 @@ if (typeof module !== 'undefined') module.exports = { Eng, NODE_TYPES, runNode }
 const $ = (s) => document.querySelector(s);
 const CAT = { Sources: '#2bb3a3', Colour: '#d39b2a', Dither: '#3d7bff', Stylize: '#4fbf6f', Glitch: '#c84a4a', Masks: '#d2d2d7', Output: '#9aa0aa' };
 const TYPE_COL = { image: 'var(--t-image)', mask: 'var(--t-mask)', palette: 'var(--t-palette)' };
+let accentIdx = 0;
 const ACCENTS = ['#3d7bff', '#ff7a2f', '#b6f23a', '#8a5cff', '#ff3fa4', '#2fd6e8', '#f2c14e', '#e8e8e8'];
 const WORK_MAX = 560, EXPORT_MAX = 2400;
 
@@ -583,6 +596,7 @@ let fullSource = null, source = null, srcVersion = 0;
 const cache = new Map();
 const els = new Map(); // node id -> {root, thumb, dots:{in:{},out:{}}, prm rows}
 
+function saveSoon() {} // replaced by the saving code near the end
 function setStatus(t) { $('#status').textContent = t; }
 function defaults(type) { const o = {}; for (const p of NODE_TYPES[type].params) o[p.k] = p.def; return o; }
 
@@ -602,6 +616,7 @@ function setSource(img) {
   $('#pdim').textContent = `${img.w}x${img.h} (preview ${source.w}x${source.h})`;
   makeThumbs(); schedule();
 }
+let restoring = false;
 function loadFile(f) {
   if (!f || !f.type.startsWith('image/')) return;
   const im = new Image();
@@ -609,7 +624,7 @@ function loadFile(f) {
     const c = document.createElement('canvas'); const k = Math.min(1, EXPORT_MAX / Math.max(im.width, im.height));
     c.width = Math.round(im.width * k); c.height = Math.round(im.height * k);
     c.getContext('2d').drawImage(im, 0, 0, c.width, c.height);
-    setSource(imageFromCanvas(c)); setStatus('Loaded ' + f.name);
+    setSource(imageFromCanvas(c)); setStatus('Loaded ' + f.name); if (!restoring) rememberImage(f);
   };
   im.src = URL.createObjectURL(f);
 }
@@ -668,7 +683,7 @@ function evalNode(id, ctx, memo, stack = new Set()) {
   return res;
 }
 let pending = false;
-function schedule() { if (!pending) { pending = true; requestAnimationFrame(() => { pending = false; evaluate(); }); } }
+function schedule() { saveSoon(); if (!pending) { pending = true; requestAnimationFrame(() => { pending = false; evaluate(); }); } }
 function evaluate() {
   if (!source) return;
   const t0 = performance.now();
@@ -847,7 +862,7 @@ function startDrag(from, ev) {
 }
 
 // ---------- canvas pan / zoom ----------
-function applyView() { world.style.transform = `translate(${view.x}px,${view.y}px) scale(${view.z})`; }
+function applyView() { saveSoon(); world.style.transform = `translate(${view.x}px,${view.y}px) scale(${view.z})`; }
 cv.addEventListener('mousedown', (ev) => {
   select(null);
   const sx = ev.clientX, sy = ev.clientY, ox = view.x, oy = view.y;
@@ -973,14 +988,16 @@ document.addEventListener('click', (e) => {
   const mi = e.target.closest('.mi'); if (!mi) return;
   if (mi.dataset.tpl) return loadTemplate(mi.dataset.tpl);
   ({
-    open: () => $('#file').click(), sample: () => { setSource(sampleImage()); setStatus('Using the sample picture.'); },
+    open: () => $('#file').click(), sample: () => { setSource(sampleImage()); rememberImage(null); setStatus('Using the sample picture.'); },
+    saveproj: saveProject, openproj: () => $('#projFile').click(), reset: startOver,
     export: exportPng, del: () => selected && removeNode(selected), clear: clearGraph, palette: openPalette, fit: fitAll,
     dup: () => { const n = nodes.find((x) => x.id === selected); if (n) addNode(n.type, n.x + 30, n.y + 30, JSON.parse(JSON.stringify(n.params))); },
     help: () => alert('Drop or open an image, pick a template from the Graph menu, and change the settings on each node.\n\nWire: drag from an output dot (right side of a node) to an input dot (left side). Colours must match: blue = picture, grey = mask, yellow = palette.\nDrag a connected input dot away to unplug it.\n\nPan: drag empty canvas. Zoom: scroll. Add nodes: click or drag a library tile, or Ctrl/Cmd+K.\nDelete: select a node and press Delete.'),
-    about: () => alert('dithergirl web demo: a small slice of the desktop app (17 nodes) running entirely in your browser. Nothing is uploaded anywhere.'),
+    about: () => alert('dithergirl web demo: a small slice of the desktop app (17 nodes) running entirely in your browser. Nothing is uploaded anywhere. Your graph, settings and image are saved in this browser so they are here when you come back; File > Save project file keeps a backup.'),
   }[mi.dataset.a] || (() => {}))();
 });
 $('#file').onchange = (e) => loadFile(e.target.files[0]);
+$('#projFile').onchange = (e) => openProject(e.target.files[0]);
 $('#exportBtn').onclick = exportPng;
 $('#searchBtn').onclick = openPalette;
 addEventListener('keydown', (e) => {
@@ -998,7 +1015,7 @@ addEventListener('keydown', (e) => {
 $('#accents').innerHTML = ACCENTS.map((c, i) => `<i style="background:${c}" data-i="${i}" class="${i ? '' : 'on'}"></i>`).join('');
 $('#accents').onclick = (e) => {
   const i = e.target.dataset.i; if (i == null) return;
-  document.documentElement.style.setProperty('--accent', ACCENTS[i]);
+  document.documentElement.style.setProperty('--accent', ACCENTS[i]); accentIdx = +i; saveSoon();
   [...$('#accents').children].forEach((x) => x.classList.toggle('on', x.dataset.i === i));
 };
 // drag-and-drop image files
@@ -1034,9 +1051,122 @@ $('#palIn').onkeydown = (e) => {
 $('#palList').onclick = (e) => { const r = e.target.closest('.pr'); if (r) choosePalette(+r.dataset.i); };
 $('#scrim').onclick = (e) => { if (e.target.id === 'scrim') closePalette(); };
 
+// ---------- saving: the graph in localStorage, the image in IndexedDB (both stay in this browser) ----------
+const KEY = 'dithergirl-web-v1', IDB = 'dithergirl-web', STORE = 'kv';
+let saveTimer = 0, saveOn = false, lastImage = null;
+const armSaving = () => { saveOn = true; };
+function snapshot() {
+  return { v: 1, nodes: nodes.map((n) => ({ id: n.id, type: n.type, x: n.x, y: n.y, params: n.params })), conns, nextId, view, accent: accentIdx };
+}
+saveSoon = function () {
+  if (!saveOn) return;
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(() => { try { localStorage.setItem(KEY, JSON.stringify(snapshot())); } catch (e) { /* storage blocked or full: just don't save */ } }, 400);
+};
+function applySnapshot(d) {
+  if (!d || d.v !== 1 || !Array.isArray(d.nodes) || !d.nodes.length || d.nodes.some((n) => !NODE_TYPES[n.type])) return false;
+  clearGraph();
+  for (const n of d.nodes) { const m = { id: n.id, type: n.type, x: n.x, y: n.y, params: Object.assign(defaults(n.type), n.params) }; nodes.push(m); buildNodeEl(m); }
+  conns = (d.conns || []).filter((c) => nodes.some((n) => n.id === c.from.node) && nodes.some((n) => n.id === c.to.node));
+  nextId = Math.max(d.nextId || 1, ...nodes.map((n) => n.id + 1));
+  if (d.view) view = d.view;
+  accentIdx = ACCENTS[d.accent] ? d.accent : 0;
+  document.documentElement.style.setProperty('--accent', ACCENTS[accentIdx]);
+  [...$('#accents').children].forEach((x) => x.classList.toggle('on', +x.dataset.i === accentIdx));
+  select(null); applyView(); refreshMaskRows(); requestAnimationFrame(drawWires); schedule();
+  return true;
+}
+function restoreSaved() {
+  try { const raw = localStorage.getItem(KEY); if (raw && applySnapshot(JSON.parse(raw))) { setStatus('Welcome back: your last session was restored.'); return true; } } catch (e) { /* bad or blocked: start fresh */ }
+  return false;
+}
+function idb(mode, fn) {
+  return new Promise((ok, no) => {
+    const r = indexedDB.open(IDB, 1);
+    r.onupgradeneeded = () => r.result.createObjectStore(STORE);
+    r.onerror = () => no(r.error);
+    r.onsuccess = () => { const q = fn(r.result.transaction(STORE, mode).objectStore(STORE)); q.onsuccess = () => ok(q.result); q.onerror = () => no(q.error); };
+  });
+}
+function rememberImage(f) {
+  lastImage = f;
+  if (!f) return idb('readwrite', (s) => s.delete('image')).catch(() => {});
+  idb('readwrite', (s) => s.put(f, 'image')).catch(() => {});
+  // ask the browser not to clear our storage when space runs low (Chrome grants this quietly, Firefox asks)
+  if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
+}
+function restoreImage() {
+  idb('readonly', (s) => s.get('image')).then((f) => { if (f) { lastImage = f; restoring = true; loadFile(f); restoring = false; } }).catch(() => {});
+}
+function startOver() {
+  try { localStorage.removeItem(KEY); } catch (e) {}
+  rememberImage(null); setSource(sampleImage()); loadTemplate('Game Boy'); setStatus('Started over. Saved work cleared.');
+}
+// a project file: the graph plus the image, so work can be moved or backed up
+function saveProject() {
+  const out = (image) => {
+    const b = new Blob([JSON.stringify({ app: 'dithergirl-web', graph: snapshot(), image })], { type: 'application/json' });
+    const a = document.createElement('a'); a.href = URL.createObjectURL(b); a.download = 'dithergirl-project.json'; a.click(); setStatus('Project saved.');
+  };
+  if (!lastImage) return out(null);
+  const r = new FileReader(); r.onload = () => out(r.result); r.readAsDataURL(lastImage);
+}
+function openProject(f) {
+  if (!f) return;
+  f.text().then((t) => {
+    const d = JSON.parse(t);
+    if (d.app !== 'dithergirl-web' || !applySnapshot(d.graph)) throw new Error('bad file');
+    if (d.image) fetch(d.image).then((r) => r.blob()).then((b) => { const file = new File([b], 'project image', { type: b.type }); loadFile(file); });
+    else { setSource(sampleImage()); rememberImage(null); }
+    setStatus('Project opened.');
+  }).catch(() => setStatus('That is not a dithergirl project file.'));
+  $('#projFile').value = '';
+}
+
+// ---------- download button: pick the visitor's platform from the latest GitHub release ----------
+const REPO = 'Gizmo564/dithergirl', RELEASES = `https://github.com/${REPO}/releases/latest`;
+const PLATFORMS = [
+  { id: 'windows', name: 'Windows', re: /\.(exe|msi)$|win/i },
+  { id: 'mac', name: 'macOS', re: /\.dmg$|mac|darwin|\.app\.zip$/i },
+  { id: 'linux', name: 'Linux', re: /\.appimage$|\.deb$|\.rpm$|linux/i },
+];
+function myPlatform() {
+  const u = navigator.userAgent, p = (navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || '';
+  if (/android|iphone|ipad|ipod/i.test(u) || (/mac/i.test(p) && navigator.maxTouchPoints > 1)) return 'mobile';
+  if (/win/i.test(p) || /windows/i.test(u)) return 'windows';
+  if (/mac/i.test(p) || /mac os/i.test(u)) return 'mac';
+  if (/linux|x11|cros/i.test(p + u)) return 'linux';
+  return null;
+}
+function pickAsset(assets, plat) {
+  const ok = assets.filter((a) => plat.re.test(a.name) && !/\.(sha256|sig|txt|blockmap)$/i.test(a.name));
+  // when a platform has several files, prefer an installer over a bare archive
+  return ok.find((a) => /\.(msi|exe|dmg|appimage)$/i.test(a.name)) || ok[0] || null;
+}
+function showDownloads(rel) {
+  const me = myPlatform(), assets = (rel && rel.assets) || [];
+  const links = PLATFORMS.map((p) => { const a = pickAsset(assets, p); return { p, url: a ? a.browser_download_url : RELEASES, exact: !!a }; });
+  $('#dlMenu').innerHTML = links.map((l) => `<a class="mi" href="${l.url}" target="_blank" rel="noopener">${l.p.name}${l.exact ? '' : '<span class="k">releases page</span>'}</a>`).join('')
+    + `<div class="sep"></div><a class="mi" href="${RELEASES}" target="_blank" rel="noopener">All downloads${rel && rel.tag_name ? `<span class="k">${rel.tag_name}</span>` : ''}</a>`;
+  const mine = links.find((l) => l.p.id === me);
+  if (mine) { $('#dlBtn').href = mine.url; $('#dlBtn').firstChild.textContent = 'Download for ' + mine.p.name + ' '; $('#dlSub').textContent = rel && rel.tag_name ? rel.tag_name : ''; }
+  else if (me === 'mobile') { $('#dlBtn').firstChild.textContent = 'Desktop app '; $('#dlSub').textContent = 'for Windows, macOS, Linux'; }
+}
+function detectDownload() {
+  showDownloads(null); // right away, with the releases page as the target
+  let cached = null; try { cached = JSON.parse(localStorage.getItem('dithergirl-release') || 'null'); } catch (e) {}
+  if (cached && Date.now() - cached.at < 3600e3) return showDownloads(cached.rel);
+  fetch(`https://api.github.com/repos/${REPO}/releases/latest`).then((r) => r.ok ? r.json() : null).then((rel) => {
+    if (!rel) return;
+    const slim = { tag_name: rel.tag_name, assets: (rel.assets || []).map((a) => ({ name: a.name, browser_download_url: a.browser_download_url })) };
+    try { localStorage.setItem('dithergirl-release', JSON.stringify({ at: Date.now(), rel: slim })); } catch (e) {}
+    showDownloads(slim);
+  }).catch(() => {});
+}
+
 // ---------- start ----------
 applyView();
-const boot = () => { setSource(sampleImage()); buildLibrary(); loadTemplate('Game Boy'); };
+const boot = () => { setSource(sampleImage()); buildLibrary(); if (!restoreSaved()) loadTemplate('Game Boy'); restoreImage(); detectDownload(); armSaving(); };
 const lg = $('#logo'); if (lg.complete) boot(); else { lg.onload = boot; lg.onerror = boot; }
 addEventListener('resize', drawWires);
 })();

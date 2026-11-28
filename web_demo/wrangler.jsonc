@@ -1,0 +1,7 @@
+{
+  // The web demo is just static files, so this Worker has no code: it only serves this folder.
+  "name": "dithergirl",
+  "compatibility_date": "2026-09-01",
+  "routes": [{ "pattern": "dithergirl.0801564.xyz", "custom_domain": true }],
+  "assets": { "directory": ".", "not_found_handling": "404-page" }
+}
